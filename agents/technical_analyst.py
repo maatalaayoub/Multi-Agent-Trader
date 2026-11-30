@@ -2,6 +2,7 @@
 
 import json
 import math
+import re
 from typing import Any
 
 import requests
@@ -17,6 +18,7 @@ from data.market_data import MarketDataError, get_market_snapshot
 
 REQUEST_TIMEOUT_SECONDS = 30
 MAX_OBSERVATIONS = 5
+ERROR_SNIPPET_LIMIT = 180
 SNAPSHOT_FIELDS = (
     "symbol",
     "timeframe",
@@ -70,10 +72,13 @@ def analyze_market(snapshot: dict[str, Any] | None = None) -> dict[str, Any]:
         prompt_snapshot = _select_snapshot_fields(snapshot)
         result = _request_analysis(prompt_snapshot)
         return _validate_analysis(result, prompt_snapshot)
-    except requests.RequestException:
-        return _fallback_result(snapshot, "The LLM request failed.")
-    except TechnicalAnalystError:
-        return _fallback_result(snapshot, "The LLM response was invalid.")
+    except requests.RequestException as error:
+        return _fallback_result(
+            snapshot, f"LLM request failed ({type(error).__name__})."
+        )
+    except TechnicalAnalystError as error:
+        reason = _safe_snippet(str(error)) or "LLM response was invalid."
+        return _fallback_result(snapshot, reason)
     except (TypeError, ValueError):
         return _fallback_result(snapshot, "The market snapshot was invalid.")
 
@@ -100,37 +105,111 @@ def _select_snapshot_fields(snapshot: dict[str, Any]) -> dict[str, Any]:
 
 
 def _request_analysis(snapshot: dict[str, Any]) -> dict[str, Any]:
+    payload = {
+        "model": LLM_MODEL,
+        "temperature": 0,
+        "max_tokens": 4096,
+        "response_format": {"type": "json_object"},
+        "messages": [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {
+                "role": "user",
+                "content": json.dumps(snapshot, allow_nan=False),
+            },
+        ],
+    }
+    headers = {
+        "Authorization": f"Bearer {LLM_API_KEY}",
+        "Content-Type": "application/json",
+    }
     response = requests.post(
         f"{LLM_BASE_URL}/chat/completions",
-        headers={
-            "Authorization": f"Bearer {LLM_API_KEY}",
-            "Content-Type": "application/json",
-        },
-        json={
-            "model": LLM_MODEL,
-            "temperature": 0,
-            "max_tokens": 900,
-            "response_format": {"type": "json_object"},
-            "messages": [
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {
-                    "role": "user",
-                    "content": json.dumps(snapshot, allow_nan=False),
-                },
-            ],
-        },
+        headers=headers,
+        json=payload,
         timeout=REQUEST_TIMEOUT_SECONDS,
     )
-    response.raise_for_status()
+    if response.status_code == 400:
+        retry_payload = payload.copy()
+        retry_payload.pop("response_format", None)
+        response = requests.post(
+            f"{LLM_BASE_URL}/chat/completions",
+            headers=headers,
+            json=retry_payload,
+            timeout=REQUEST_TIMEOUT_SECONDS,
+        )
+    if response.status_code >= 400:
+        snippet = _safe_snippet(response.text)
+        detail = f": {snippet}" if snippet else ""
+        raise TechnicalAnalystError(
+            f"LLM HTTP {response.status_code}{detail}"
+        )
 
     try:
-        content = response.json()["choices"][0]["message"]["content"]
-        result = json.loads(content)
+        choice = response.json()["choices"][0]
+        message = choice["message"]
     except (ValueError, KeyError, IndexError, TypeError) as error:
-        raise TechnicalAnalystError("LLM response was not valid JSON.") from error
-    if not isinstance(result, dict):
-        raise TechnicalAnalystError("LLM response must be a JSON object.")
-    return result
+        raise TechnicalAnalystError(
+            f"LLM response envelope was invalid ({type(error).__name__})."
+        ) from None
+    content = message.get("content") if isinstance(message, dict) else None
+    if not isinstance(content, str) or not content.strip():
+        finish_reason = choice.get("finish_reason") if isinstance(choice, dict) else None
+        if isinstance(finish_reason, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,40}", finish_reason):
+            raise TechnicalAnalystError(
+                f"LLM returned no message content (finish_reason={finish_reason})."
+            )
+        raise TechnicalAnalystError("LLM returned no message content.")
+    return _extract_json_object(content)
+
+
+def _extract_json_object(content: Any) -> dict[str, Any]:
+    if not isinstance(content, str):
+        raise TechnicalAnalystError("LLM message content was not text.")
+
+    cleaned = re.sub(
+        r"<think\b[^>]*>.*?</think\s*>", "", content, flags=re.IGNORECASE | re.DOTALL
+    )
+    cleaned = re.sub(
+        r"```(?:json)?\s*(.*?)```",
+        lambda match: match.group(1),
+        cleaned,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    cleaned = re.sub(r"```(?:json)?", "", cleaned, flags=re.IGNORECASE).strip()
+
+    decoder = json.JSONDecoder()
+    for offset, character in enumerate(cleaned):
+        if character != "{":
+            continue
+        try:
+            result, _ = decoder.raw_decode(cleaned[offset:])
+        except json.JSONDecodeError:
+            continue
+        if isinstance(result, dict):
+            return result
+
+    snippet = _safe_snippet(cleaned)
+    detail = f": {snippet}" if snippet else ""
+    raise TechnicalAnalystError(f"LLM content contained no valid JSON object{detail}.")
+
+
+def _safe_snippet(value: Any) -> str:
+    """Return a short error detail with credentials and control characters removed."""
+    if not isinstance(value, str):
+        return ""
+    snippet = value.replace(LLM_API_KEY, "[REDACTED]") if LLM_API_KEY else value
+    snippet = re.sub(
+        r'(?i)"(?:reasoning|analysis|thoughts?)"\s*:\s*"(?:\\.|[^"\\])*"',
+        '"reasoning":"[REDACTED]"',
+        snippet,
+    )
+    snippet = re.sub(
+        r"(?i)(authorization\s*[:=]\s*bearer\s+)[^\s,;\"']+",
+        r"\1[REDACTED]",
+        snippet,
+    )
+    snippet = re.sub(r"[\r\n\t]+", " ", snippet)
+    return snippet.strip()[:ERROR_SNIPPET_LIMIT]
 
 
 def _validate_analysis(

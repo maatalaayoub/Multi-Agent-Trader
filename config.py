@@ -4,7 +4,7 @@ import os
 
 from dotenv import load_dotenv
 
-load_dotenv()
+load_dotenv(override=False)
 
 # Market data and strategy defaults. No live trading is implemented.
 DEFAULT_SYMBOL = "BTC/USDT"
