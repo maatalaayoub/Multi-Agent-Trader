@@ -1,5 +1,6 @@
 """Starter settings for the demo trading project."""
 
+import math
 import os
 
 from dotenv import load_dotenv
@@ -9,10 +10,11 @@ load_dotenv(override=False)
 # Market data and strategy defaults. No live trading is implemented.
 DEFAULT_SYMBOL = "BTC/USDT"
 DEFAULT_TIMEFRAME = "1h"
-RISK_PER_TRADE_PERCENT = 1.0
 
 # The connection test always uses Binance Spot Testnet.
 USE_TESTNET = True
+EXCHANGE_API_KEY = os.getenv("EXCHANGE_API_KEY", "").strip()
+EXCHANGE_SECRET_KEY = os.getenv("EXCHANGE_SECRET_KEY", "").strip()
 
 # OpenAI-compatible chat-completions settings. Keep the API key in .env.
 LLM_API_KEY = os.getenv("LLM_API_KEY", "").strip()
@@ -21,3 +23,39 @@ LLM_BASE_URL = (
     or "https://api.openai.com/v1"
 )
 LLM_MODEL = os.getenv("LLM_MODEL", "gpt-4o-mini").strip() or "gpt-4o-mini"
+
+
+def _read_float_setting(name: str, default: float) -> float:
+    value = os.getenv(name)
+    if value is None or not value.strip():
+        return default
+    try:
+        return float(value)
+    except ValueError:
+        raise ValueError(f"{name} must be a number.") from None
+
+
+def _read_int_setting(name: str, default: int) -> int:
+    value = os.getenv(name)
+    if value is None or not value.strip():
+        return default
+    try:
+        return int(value)
+    except ValueError:
+        raise ValueError(f"{name} must be an integer.") from None
+
+
+RISK_PER_TRADE_PCT = _read_float_setting("RISK_PER_TRADE_PCT", 1.0)
+RISK_PER_TRADE_PERCENT = RISK_PER_TRADE_PCT
+MIN_CONFIDENCE = _read_int_setting("MIN_CONFIDENCE", 60)
+MIN_RISK_REWARD = _read_float_setting("MIN_RISK_REWARD", 1.5)
+MAX_ATR_PCT = _read_float_setting("MAX_ATR_PCT", 8.0)
+
+if not math.isfinite(RISK_PER_TRADE_PCT) or not 0 < RISK_PER_TRADE_PCT <= 100:
+    raise ValueError("RISK_PER_TRADE_PCT must be greater than 0 and at most 100.")
+if not 0 <= MIN_CONFIDENCE <= 100:
+    raise ValueError("MIN_CONFIDENCE must be between 0 and 100.")
+if not math.isfinite(MIN_RISK_REWARD) or MIN_RISK_REWARD <= 0:
+    raise ValueError("MIN_RISK_REWARD must be greater than 0.")
+if not math.isfinite(MAX_ATR_PCT) or MAX_ATR_PCT <= 0:
+    raise ValueError("MAX_ATR_PCT must be greater than 0.")
