@@ -45,11 +45,24 @@ def _read_int_setting(name: str, default: int) -> int:
         raise ValueError(f"{name} must be an integer.") from None
 
 
+def _read_bool_setting(name: str, default: bool) -> bool:
+    value = os.getenv(name)
+    if value is None or not value.strip():
+        return default
+    normalized = value.strip().lower()
+    if normalized in {"true", "1", "yes", "on"}:
+        return True
+    if normalized in {"false", "0", "no", "off"}:
+        return False
+    raise ValueError(f"{name} must be true or false.")
+
+
 RISK_PER_TRADE_PCT = _read_float_setting("RISK_PER_TRADE_PCT", 1.0)
 RISK_PER_TRADE_PERCENT = RISK_PER_TRADE_PCT
 MIN_CONFIDENCE = _read_int_setting("MIN_CONFIDENCE", 60)
 MIN_RISK_REWARD = _read_float_setting("MIN_RISK_REWARD", 1.5)
 MAX_ATR_PCT = _read_float_setting("MAX_ATR_PCT", 8.0)
+ALLOW_TESTNET_EXECUTION = _read_bool_setting("ALLOW_TESTNET_EXECUTION", False)
 
 if not math.isfinite(RISK_PER_TRADE_PCT) or not 0 < RISK_PER_TRADE_PCT <= 100:
     raise ValueError("RISK_PER_TRADE_PCT must be greater than 0 and at most 100.")

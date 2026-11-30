@@ -1,0 +1,131 @@
+"""Verify execution safety without submitting orders by default."""
+
+import argparse
+import json
+from unittest.mock import patch
+
+from agents import execute_demo_order
+from config import ALLOW_TESTNET_EXECUTION, MIN_RISK_REWARD
+from data.market_data import get_market_snapshot
+
+
+class FakeExchange:
+    def __init__(self) -> None:
+        self.sandbox = False
+        self.create_order_calls = 0
+
+    def set_sandbox_mode(self, enabled: bool) -> None:
+        self.sandbox = enabled
+
+    def load_markets(self) -> dict:
+        return {
+            "BTC/USDT": {
+                "limits": {
+                    "amount": {"min": 0.00001},
+                    "cost": {"min": 5.0},
+                }
+            }
+        }
+
+    def amount_to_precision(self, symbol: str, amount: float) -> str:
+        return f"{amount:.5f}"
+
+    def create_order(self, *args, **kwargs):
+        self.create_order_calls += 1
+        raise AssertionError("Dry-run must never submit an order.")
+
+
+def _approved_sample(price: float = 60000.0) -> dict:
+    base_size = 0.001
+    return {
+        "symbol": "BTC/USDT",
+        "timeframe": "1h",
+        "source_signal": "BUY",
+        "source_confidence": 90,
+        "decision": "APPROVED",
+        "approved": True,
+        "position_size_base": base_size,
+        "position_size_quote": base_size * price,
+        "entry_price": price,
+    }
+
+
+def _run_safety_checks() -> dict:
+    hold_decision = {
+        "symbol": "BTC/USDT",
+        "decision": "HOLD",
+        "approved": False,
+        "source_signal": "HOLD",
+    }
+    hold_result = execute_demo_order(hold_decision)
+    assert hold_result["status"] == "SKIPPED"
+
+    approved = _approved_sample()
+    with patch("agents.execution_agent.ALLOW_TESTNET_EXECUTION", False):
+        disabled_result = execute_demo_order(approved, market_snapshot={"last_close_price": 60000.0})
+    assert disabled_result["status"] == "SKIPPED"
+
+    fake_exchange = FakeExchange()
+    with patch("agents.execution_agent.ccxt.binance", return_value=fake_exchange):
+        dry_run_result = execute_demo_order(
+            approved,
+            market_snapshot={
+                "symbol": "BTC/USDT",
+                "timeframe": "1h",
+                "last_close_price": 60000.0,
+            },
+            dry_run=True,
+        )
+    assert dry_run_result["status"] == "DRY_RUN"
+    assert fake_exchange.sandbox and fake_exchange.create_order_calls == 0
+    return {
+        "hold": hold_result,
+        "execution_disabled": disabled_result,
+        "dry_run": dry_run_result,
+    }
+
+
+def _run_explicit_testnet_order() -> dict:
+    if not ALLOW_TESTNET_EXECUTION:
+        return {
+            "status": "SKIPPED",
+            "reasons": [
+                "Set ALLOW_TESTNET_EXECUTION=True and pass --live-testnet to opt in."
+            ],
+        }
+
+    snapshot = get_market_snapshot()
+    price = float(snapshot["last_close_price"])
+    atr = float(snapshot["indicators"]["ATR_14"])
+    risk_decision = {
+        **_approved_sample(price),
+        "position_size_base": min(0.0002, 50.0 / price),
+        "position_size_quote": min(0.0002, 50.0 / price) * price,
+        "entry_price": price,
+        "stop_loss": price - atr,
+        "take_profit": price + atr * MIN_RISK_REWARD,
+    }
+    return execute_demo_order(
+        risk_decision,
+        market_snapshot=snapshot,
+        dry_run=False,
+    )
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--live-testnet",
+        action="store_true",
+        help="Submit one small market order on Spot Testnet (also requires ALLOW_TESTNET_EXECUTION=True).",
+    )
+    args = parser.parse_args()
+
+    results = {"safety_checks": _run_safety_checks()}
+    if args.live_testnet:
+        results["live_testnet"] = _run_explicit_testnet_order()
+    print(json.dumps(results, indent=2, allow_nan=False))
+
+
+if __name__ == "__main__":
+    main()
