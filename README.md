@@ -167,6 +167,33 @@ until all indicator values exist. Replay rejects invalid or gapped input,
 including data loaded with `allow_gaps=True`; it does not fill gaps or generate
 signals, orders, or performance results.
 
+### Downloading public Binance Spot candles
+
+`python -m backtest.download_data` is a separate, explicit downloader for
+public Binance Spot klines. It uses only the unauthenticated
+`https://api.binance.com/api/v3/klines` market-data endpoint; it does not load
+`.env`, use CCXT, or access balances or orders. The defaults are `BTC/USDT`,
+`1h`, and the trailing two calendar years through the current UTC time. It
+prints the resolved UTC range. Start is inclusive and end is exclusive:
+
+```powershell
+.\.venv\Scripts\python.exe -m backtest.download_data `
+  --output .\data\btc-usdt-1h.csv
+```
+
+Use `--start 2024-01-01T00:00:00Z --end 2026-01-01T00:00:00Z` to specify a
+different UTC range. The downloader pages at Binance's public kline limit,
+uses bounded retries, excludes candles not fully closed at retrieval time,
+and validates the resulting CSV with `load_ohlcv_csv()`. Gaps, duplicates,
+malformed responses, and empty results fail rather than being filled. Existing
+CSV or manifest files are refused unless `--overwrite` is explicitly supplied.
+A sibling `<output>.manifest.json` records the source, symbol, timeframe, UTC
+range, retrieval time, row count, schema version, and SHA-256 checksum.
+
+Public historical candles do not contain historical spread, order-book depth,
+latency, or realistic fill information. They are inputs for an approximate
+offline simulation, not evidence of executable prices or future performance.
+
 `backtest.decisions.TimestampedDecisionProvider` accepts locally supplied
 decision records for replay. Each record requires `symbol`, `timeframe`,
 `decision_timestamp` (an ISO-8601 timestamp with an explicit timezone, matching
