@@ -127,6 +127,27 @@ the LLM, enforces `MAX_LLM_CALLS_PER_HOUR`, and writes persistent events and
 reports under `logs/`. The dashboard's **Stop Autopilot** button stops the
 dashboard-managed worker; closing the browser does not stop that worker.
 
+## Offline historical OHLCV files
+
+`backtest.data.load_ohlcv_csv()` reads a local CSV only; it has no exchange,
+HTTP, or LLM integration. Each file represents one symbol and timeframe and
+must include these columns:
+
+```csv
+symbol,timeframe,timestamp,open,high,low,close,volume
+BTC/USDT,1h,2025-01-01T00:00:00Z,100,105,98,102,10
+BTC/USDT,1h,2025-01-01T01:00:00Z,102,107,101,106,12
+```
+
+`timestamp` is the candle open time and must include a timezone (`Z` or an
+explicit UTC offset); the loader normalizes it to UTC. A file must contain one
+symbol and one fixed-duration timeframe (`m`, `h`, `d`, or `w`), with rows
+already strictly ordered and unique. Prices, volume, and OHLC relationships
+are validated. Missing expected intervals are rejected by default. Passing
+`allow_gaps=True` returns the missing intervals as metadata; it never creates
+or interpolates candles. This is only an input loader, not a backtest engine,
+strategy, or performance evaluation.
+
 ## Tests
 
 Run the complete offline unit-test suite with:
