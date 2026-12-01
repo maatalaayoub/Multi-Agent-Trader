@@ -1,0 +1,269 @@
+{
+  "baselines": {
+    "buy_and_hold_spot": {
+      "assumptions": {
+        "end_state": "No forced liquidation; remaining base is marked at the same final candle close.",
+        "entry": "Invest available starting cash at the first candle open with a completed prior candle available (the second candle in this data range), reserving enough quote for the taker fee.",
+        "liquidity": "The maximum participation fraction is applied to the preceding completed candle's reported volume; any unfilled cash remains cash. With fewer than two candles, no entry occurs."
+      },
+      "ending_inventory": {
+        "BTC/USDT": 0.010268790399851856
+      },
+      "label": "Buy-and-hold Spot baseline (not a strategy result)",
+      "metrics": {
+        "annualized_mean_return_pct": -13.359786528169975,
+        "annualized_volatility_pct": 44.648382420116114,
+        "average_exposure_pct": 99.99429191163878,
+        "average_loss_quote": null,
+        "average_win_quote": null,
+        "final_equity_quote": 627.3346791456057,
+        "gross_return_before_fees_pct": -37.166631985539325,
+        "initial_equity_quote": 1000.0,
+        "max_drawdown_duration_periods": 10100,
+        "max_drawdown_duration_seconds": 36360000.0,
+        "max_drawdown_pct": -55.72390481542986,
+        "max_drawdown_peak_timestamp": "2025-10-06T19:00:00Z",
+        "max_drawdown_peak_to_trough_periods": 9851,
+        "max_drawdown_quote": 721.0575183734376,
+        "max_drawdown_recovered": false,
+        "max_drawdown_recovery_timestamp": null,
+        "max_drawdown_trough_timestamp": "2026-11-21T06:00:00Z",
+        "maximum_exposure_pct": 100.0,
+        "net_return_pct": -37.26653208543943,
+        "open_trade_count": 1,
+        "profit_factor": null,
+        "sharpe_ratio": -0.29922218463508743,
+        "sortino_ratio": -0.41873178384834303,
+        "time_in_market_pct": 99.99429191163878,
+        "total_fees_quote": 0.999000999000999,
+        "trade_count": 0,
+        "turnover_quote": 999.0009990009991,
+        "turnover_ratio": 0.999000999000999,
+        "unavailable_reasons": {
+          "average_loss_quote": "No losing completed trades.",
+          "average_win_quote": "No winning completed trades.",
+          "profit_factor": "Profit factor is undefined without losing completed trades.",
+          "win_rate_pct": "No completed trades."
+        },
+        "win_rate_pct": null
+      }
+    },
+    "no_trade_cash": {
+      "label": "No-trade cash baseline (not a strategy result)",
+      "metrics": {
+        "annualized_mean_return_pct": 0.0,
+        "annualized_volatility_pct": 0.0,
+        "average_exposure_pct": 0.0,
+        "average_loss_quote": null,
+        "average_win_quote": null,
+        "final_equity_quote": 1000.0,
+        "gross_return_before_fees_pct": 0.0,
+        "initial_equity_quote": 1000.0,
+        "max_drawdown_duration_periods": 0,
+        "max_drawdown_duration_seconds": 0.0,
+        "max_drawdown_pct": 0.0,
+        "max_drawdown_peak_timestamp": null,
+        "max_drawdown_peak_to_trough_periods": 0,
+        "max_drawdown_quote": 0.0,
+        "max_drawdown_recovered": true,
+        "max_drawdown_recovery_timestamp": null,
+        "max_drawdown_trough_timestamp": null,
+        "maximum_exposure_pct": 0.0,
+        "net_return_pct": 0.0,
+        "open_trade_count": 0,
+        "profit_factor": null,
+        "sharpe_ratio": null,
+        "sortino_ratio": null,
+        "time_in_market_pct": 0.0,
+        "total_fees_quote": 0.0,
+        "trade_count": 0,
+        "turnover_quote": 0.0,
+        "turnover_ratio": 0.0,
+        "unavailable_reasons": {
+          "average_loss_quote": "No losing completed trades.",
+          "average_win_quote": "No winning completed trades.",
+          "profit_factor": "Profit factor is undefined without losing completed trades.",
+          "sharpe_ratio": "Return volatility is zero; the ratio is undefined.",
+          "sortino_ratio": "There are no negative period returns; downside deviation is zero.",
+          "win_rate_pct": "No completed trades."
+        },
+        "win_rate_pct": null
+      }
+    }
+  },
+  "ending_state": {
+    "base_inventory": {
+      "BTC/USDT": 0.0008262852395008938
+    },
+    "final_marked_equity": 967.68011208704,
+    "open_positions": {
+      "BTC/USDT": {
+        "cost_basis_quote": 50.05,
+        "entry_bar_open_timestamp": "2026-12-01T06:00:00Z",
+        "entry_decision_timestamp": "2026-12-01T06:00:00Z",
+        "entry_price": 60511.79133999999,
+        "pending_exit_reason": null,
+        "quantity": 0.0008262852395008938,
+        "stop_loss": 59363.15799,
+        "take_profit": 62627.67402
+      }
+    },
+    "quote_cash": 917.2011982694476
+  },
+  "metadata": {
+    "annualization_assumptions": {
+      "periods_per_year": 8765.82,
+      "return_statistic": "simple close-to-close returns; first from starting capital",
+      "sharpe_risk_free_rate_annual_pct": 0.0,
+      "sortino_target_period_return_pct": 0.0,
+      "year_definition": "365.2425 days; continuous 24/7 markets"
+    },
+    "cost_assumptions": {
+      "max_participation_fraction": 0.1,
+      "quote_order_size": 50.0,
+      "slippage_bps": 5.0,
+      "spread_bps": 10.0,
+      "taker_fee_rate": 0.001
+    },
+    "data_period": {
+      "candle_count": 17519,
+      "end_candle_close": "2026-12-01T15:00:00Z",
+      "start_candle_open": "2024-12-01T16:00:00Z"
+    },
+    "fill_assumptions": {
+      "participation_volume_reference": "preceding completed candle's reported base volume as a pre-open estimate; the first candle has no estimate and a zero fill cap",
+      "signal_fill_timing": "next candle open"
+    },
+    "metric_definitions": {
+      "exposure": "Base inventory marked at each candle close divided by marked equity.",
+      "gross_return_before_fees": "Ending equity plus fees paid, minus starting capital; spread and slippage remain included.",
+      "max_drawdown_duration": "From the peak before the deepest drawdown until recovery to that peak, or through the final sample if unrecovered.",
+      "trade_statistics": "Completed long round trips derived from fills; open positions are excluded from win/loss statistics.",
+      "turnover_ratio": "Sum of filled buy and sell quote notionals divided by starting capital."
+    },
+    "quote_currency": "USDT",
+    "runner": {
+      "baseline": {
+        "classification": "offline benchmark; not the current LLM analyst",
+        "entry_rule": "When broker inventory is zero, BUY only when EMA_20 crosses from less-than-or-equal to EMA_50 on the previous ready snapshot to greater than EMA_50 on the current ready snapshot. A protective exit that closed during the current bar defers entry evaluation until the next decision timestamp.",
+        "exit_rule": "When broker inventory is positive, SELL when EMA_20 crosses from greater-than-or-equal to EMA_50 to less than EMA_50. If that SELL is partial, repeat SELL at subsequent closes until inventory is zero.",
+        "id": "deterministic-technical",
+        "label": "Deterministic EMA crossover technical benchmark",
+        "lookahead_policy": "Each decision uses only the current completed replay snapshot and its immediately preceding completed snapshot; later candles are never read.",
+        "parameters": {
+          "atr": "ATR_14",
+          "fast_ema": "EMA_20",
+          "slow_ema": "EMA_50",
+          "stop_loss_atr_multiple": 2.0,
+          "take_profit_atr_multiple": 4.0
+        },
+        "protective_exit_policy": "If a stop-loss or take-profit is pending, return HOLD and do not queue a competing signal order. If a protective exit closes the position during the current bar, defer any new BUY evaluation until the next close decision.",
+        "risk_rule": "BUY risk levels use the decision-close price as suggested_entry, stop_loss = entry - 2 * ATR_14, and take_profit = entry + 4 * ATR_14. A BUY is HOLD if these levels are not positive and ordered.",
+        "sell_policy": "Position state is read from the broker's current base inventory, not from prior signals. A pending protective exit takes precedence and causes HOLD until the simulator clears that state; this provider never creates short inventory.",
+        "warmup_rule": "Emit HOLD until the snapshot and preceding snapshot are ready and EMA_20, EMA_50, ATR_14, and close are finite and positive."
+      },
+      "decision_coverage": {
+        "generated_records": 17519,
+        "matched_records": 17519,
+        "missing_records": 0,
+        "replay_timestamps": 17519,
+        "supplied_records": 0
+      },
+      "decision_provenance": "Generated by the fixed deterministic-technical offline benchmark.",
+      "decision_provider": "deterministic_baseline",
+      "execution_diagnostics": {
+        "decision_events": {
+          "by_outcome": {
+            "HOLD": 17327,
+            "QUEUED_NEXT_OPEN": 192
+          },
+          "by_signal": {
+            "BUY": 169,
+            "HOLD": 17327,
+            "SELL": 23
+          },
+          "total": 17519
+        },
+        "ignored_decisions": {
+          "by_outcome": {
+            "IGNORED_EXIT_PENDING": 0,
+            "IGNORED_OPEN_POSITION": 0,
+            "NO_NEXT_CANDLE": 0
+          },
+          "total": 0
+        },
+        "simulated_orders": {
+          "by_reason": {
+            "BUY_SIGNAL": {
+              "FILLED": 169
+            },
+            "SELL_SIGNAL": {
+              "FILLED": 23
+            },
+            "STOP_LOSS": {
+              "FILLED": 89
+            },
+            "TAKE_PROFIT": {
+              "FILLED": 56
+            }
+          },
+          "by_status": {
+            "FILLED": 337,
+            "PARTIAL": 0,
+            "REJECTED": 0
+          },
+          "total": 337
+        }
+      },
+      "input_files": {
+        "candles": "btc-usdt-1h.csv",
+        "decisions": "generated baseline: deterministic-technical"
+      }
+    },
+    "sampling_frequency": "one close-marked observation per 1h candle",
+    "starting_capital_quote": 1000.0,
+    "symbol": "BTC/USDT",
+    "timeframe": "1h"
+  },
+  "metrics": {
+    "annualized_mean_return_pct": -1.639737293743457,
+    "annualized_volatility_pct": 0.9090756877616087,
+    "average_exposure_pct": 0.9160247125828332,
+    "average_loss_quote": -0.7708805886315593,
+    "average_win_quote": 0.9266481334656732,
+    "final_equity_quote": 967.68011208704,
+    "gross_return_before_fees_pct": -1.5485852679457013,
+    "initial_equity_quote": 1000.0,
+    "max_drawdown_duration_periods": 16935,
+    "max_drawdown_duration_seconds": 60966000.0,
+    "max_drawdown_pct": -3.482369389486928,
+    "max_drawdown_peak_timestamp": "2024-12-26T00:00:00Z",
+    "max_drawdown_peak_to_trough_periods": 16285,
+    "max_drawdown_quote": 34.89656674810806,
+    "max_drawdown_recovered": false,
+    "max_drawdown_recovery_timestamp": null,
+    "max_drawdown_trough_timestamp": "2026-11-04T13:00:00Z",
+    "maximum_exposure_pct": 5.3063611817379615,
+    "net_return_pct": -3.2319887912960032,
+    "open_trade_count": 1,
+    "profit_factor": 0.6172763276494004,
+    "realized_pnl_quote": -32.74880173055968,
+    "sharpe_ratio": -1.8037412239908595,
+    "sortino_ratio": -2.5026927504133405,
+    "time_in_market_pct": 17.940521719276216,
+    "total_fees_quote": 16.834035233502995,
+    "trade_count": 168,
+    "turnover_quote": 16834.035233502946,
+    "turnover_ratio": 16.834035233502945,
+    "unavailable_reasons": {},
+    "unrealized_pnl_quote": 0.4289138175925089,
+    "win_rate_pct": 33.92857142857143
+  },
+  "notice": "Approximate OHLCV simulation only. This report does not establish future performance, profitability, or suitability for real-money trading. It uses the fixed deterministic technical benchmark only; it is not the current LLM analyst or strategy.",
+  "report_type": "offline_spot_simulation_performance",
+  "warnings": [
+    "This run evaluates a deterministic technical benchmark only; it is not the current LLM analyst or strategy.",
+    "Approximate historical OHLCV results do not establish future profitability.",
+    "Decision events are not fills; diagnostics report simulated order outcomes separately."
+  ]
+}

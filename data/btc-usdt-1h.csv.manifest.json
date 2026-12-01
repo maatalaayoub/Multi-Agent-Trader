@@ -1,0 +1,13 @@
+{
+  "closed_candles_only": true,
+  "range_semantics": "candle open timestamps in [utc_start, utc_end)",
+  "retrieved_at": "2026-12-01T15:49:11Z",
+  "row_count": 17519,
+  "schema_version": "1.0",
+  "sha256_checksum": "4030fc15de9a4e94e3a747d37de1bf1e8d60dacef0ec182096bb313a77b93ad9",
+  "source_endpoint": "https://api.binance.com/api/v3/klines",
+  "symbol": "BTC/USDT",
+  "timeframe": "1h",
+  "utc_end": "2026-12-01T15:49:11Z",
+  "utc_start": "2024-12-01T15:49:11Z"
+}
