@@ -81,6 +81,27 @@ class AutopilotTests(unittest.TestCase):
             "market_reference": autopilot._market_reference(_snapshot(candle)),
         }
 
+    def test_continuous_worker_does_not_run_when_autopilot_is_disabled(self) -> None:
+        with (
+            patch.object(autopilot, "AUTOPILOT_ENABLED", False),
+            patch.object(autopilot, "run_cycle") as run_cycle,
+        ):
+            result = autopilot._run_continuously()
+
+        self.assertEqual(result, 0)
+        run_cycle.assert_not_called()
+
+    def test_continuous_worker_rejects_non_testnet_configuration(self) -> None:
+        with (
+            patch.object(autopilot, "AUTOPILOT_ENABLED", True),
+            patch.object(autopilot, "USE_TESTNET", False),
+            patch.object(autopilot, "run_cycle") as run_cycle,
+        ):
+            result = autopilot._run_continuously()
+
+        self.assertEqual(result, 2)
+        run_cycle.assert_not_called()
+
     def test_unchanged_market_skips_llm_and_persists_token_saved_event(self) -> None:
         snapshot = _snapshot()
         autopilot.append_event(self._prior_analysis_event(snapshot["last_closed_timestamp"]))

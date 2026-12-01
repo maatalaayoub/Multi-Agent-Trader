@@ -61,6 +61,21 @@ class DashboardAutopilotTests(unittest.TestCase):
         self.assertEqual(raised.exception.status_code, 409)
         popen.assert_not_called()
 
+    def test_dashboard_stays_on_localhost_and_rejects_non_testnet_start(self) -> None:
+        self.assertEqual(dashboard_app.DASHBOARD_HOST, "127.0.0.1")
+        with (
+            patch.object(dashboard_app, "AUTOPILOT_ENABLED", True),
+            patch.object(dashboard_app, "USE_TESTNET", False),
+            patch.object(dashboard_app.subprocess, "Popen") as popen,
+        ):
+            with self.assertRaises(HTTPException) as raised:
+                dashboard_app.start_autopilot_worker(
+                    dashboard_app.AutopilotStartRequest()
+                )
+
+        self.assertEqual(raised.exception.status_code, 403)
+        popen.assert_not_called()
+
     def test_execution_enabled_requires_confirmation_to_start(self) -> None:
         with (
             patch.object(dashboard_app, "AUTOPILOT_ENABLED", True),

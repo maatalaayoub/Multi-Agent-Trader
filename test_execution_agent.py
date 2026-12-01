@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import unittest
 from unittest.mock import patch
 
 from agents import execute_demo_order
@@ -52,6 +53,44 @@ def _approved_sample(price: float = 60000.0) -> dict:
         "position_size_quote": base_size * price,
         "entry_price": price,
     }
+
+
+class ExecutionSafetyTests(unittest.TestCase):
+    def test_execution_skips_when_testnet_execution_is_not_enabled(self) -> None:
+        with (
+            patch("agents.execution_agent.USE_TESTNET", True),
+            patch("agents.execution_agent.ALLOW_TESTNET_EXECUTION", False),
+            patch("agents.execution_agent.ccxt.binance") as binance,
+        ):
+            result = execute_demo_order(
+                _approved_sample(),
+                market_snapshot={
+                    "symbol": "BTC/USDT",
+                    "timeframe": "1h",
+                    "last_close_price": 60000.0,
+                },
+            )
+
+        self.assertEqual(result["status"], "SKIPPED")
+        binance.assert_not_called()
+
+    def test_execution_skips_when_testnet_mode_is_disabled(self) -> None:
+        with (
+            patch("agents.execution_agent.USE_TESTNET", False),
+            patch("agents.execution_agent.ALLOW_TESTNET_EXECUTION", True),
+            patch("agents.execution_agent.ccxt.binance") as binance,
+        ):
+            result = execute_demo_order(
+                _approved_sample(),
+                market_snapshot={
+                    "symbol": "BTC/USDT",
+                    "timeframe": "1h",
+                    "last_close_price": 60000.0,
+                },
+            )
+
+        self.assertEqual(result["status"], "SKIPPED")
+        binance.assert_not_called()
 
 
 def _run_safety_checks() -> dict:

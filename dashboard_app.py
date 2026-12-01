@@ -1,4 +1,8 @@
-"""Loopback-only FastAPI dashboard for the demo trading pipeline."""
+"""Loopback-only FastAPI dashboard for the demo trading pipeline.
+
+The dashboard API has no authentication. Keep it bound to localhost and never
+expose it to a network.
+"""
 
 import math
 import subprocess
@@ -41,6 +45,7 @@ STATE_LOCK = threading.Lock()
 LATEST_RUN: dict[str, Any] | None = None
 RECENT_LOGS: list[dict[str, str]] = []
 MAX_LOG_ENTRIES = 50
+DASHBOARD_HOST = "127.0.0.1"
 PROJECT_ROOT = Path(__file__).resolve().parent
 AUTOPILOT_WORKER_LOG_PATH = PROJECT_ROOT / "logs" / "autopilot_worker.log"
 AUTOPILOT_PROCESS_LOCK = threading.Lock()
@@ -564,6 +569,7 @@ DASHBOARD_HTML = r"""<!doctype html>
     <label class="check"><input type="checkbox" id="confirmToggle"> I explicitly confirm a Testnet order</label>
     <button class="danger" id="executeButton"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 20 6v5c0 5-3.4 8.3-8 10-4.6-1.7-8-5-8-10V6l8-3Z"/><path d="m9 12 2 2 4-4"/></svg><span id="executeButtonLabel">Execute Demo Order</span></button>
   </div>
+  <p class="warning">Security: this dashboard API has no authentication. It is bound to 127.0.0.1; do not bind it to 0.0.0.0 or expose it to a network.</p>
   <p class="warning">Orders are disabled by default. A real order can only target Binance Spot Testnet and requires both ALLOW_TESTNET_EXECUTION=True and explicit confirmation.</p>
   <p class="status" id="statusLine" role="status">Ready. Run an analysis to populate the dashboard.</p>
   <section class="grid">
@@ -607,8 +613,8 @@ DASHBOARD_HTML = r"""<!doctype html>
       <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
         <div><h2>Autopilot &amp; continuous report</h2><p class="subtle" id="autopilotStatus">Checking worker status…</p></div>
         <div class="autopilot-controls">
-          <button class="primary" id="startAutopilotButton" disabled>Start Autopilot</button>
-          <button class="danger" id="stopAutopilotButton" disabled>Stop Autopilot</button>
+          <button class="primary" id="startAutopilotButton" disabled><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7-11-7Z"/></svg>Start Autopilot</button>
+          <button class="danger" id="stopAutopilotButton" disabled><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="1"/></svg>Stop Autopilot</button>
           <button id="generateReportButton"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 7v5h-5"/><path d="M4.9 9A7.5 7.5 0 0 1 18 6l2 6M4 17v-5h5"/><path d="M19.1 15A7.5 7.5 0 0 1 6 18l-2-6"/></svg>Generate Report Now / Refresh</button>
         </div>
       </div>
@@ -632,12 +638,12 @@ DASHBOARD_HTML = r"""<!doctype html>
   <form method="dialog" class="dialog-content">
     <button class="dialog-close" type="submit" value="cancel" aria-label="Close dialog">×</button>
     <div class="dialog-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 20 6v5c0 5-3.4 8.3-8 10-4.6-1.7-8-5-8-10V6l8-3Z"/><path d="M12 8v4m0 4h.01"/></svg></div>
-    <p class="dialog-eyebrow">Testnet order confirmation</p>
+    <p class="dialog-eyebrow" id="confirmationEyebrow">Testnet order confirmation</p>
     <h2 id="executionDialogTitle">Submit this demo order?</h2>
     <p class="dialog-copy" id="executionDialogDescription">This will submit the current approved order to Binance Spot Testnet. No live exchange order will be placed.</p>
     <div class="dialog-actions">
       <button type="submit" value="cancel">Cancel</button>
-      <button class="primary" type="submit" value="confirm">Submit testnet order</button>
+      <button class="primary" type="submit" value="confirm" id="confirmationSubmitButton">Submit testnet order</button>
     </div>
   </form>
 </dialog>
@@ -1056,11 +1062,16 @@ async function dryRun() {
   } catch (error) { setStatus(error.message,true); }
   finally { setButtonLoading($("dryRunButton"), false); }
 }
-function confirmTestnetOrder() {
+function confirmAction(eyebrow, title, description, confirmLabel) {
   const dialog = $("executionDialog");
-  dialog.showModal();
+  text("confirmationEyebrow", eyebrow);
+  text("executionDialogTitle", title);
+  text("executionDialogDescription", description);
+  text("confirmationSubmitButton", confirmLabel);
+  dialog.returnValue = "";
   return new Promise(resolve => {
     dialog.addEventListener("close", () => resolve(dialog.returnValue === "confirm"), {once:true});
+    dialog.showModal();
   });
 }
 async function executeFromControl() {
@@ -1070,7 +1081,12 @@ async function executeFromControl() {
     setStatus("Enable explicit Testnet order confirmation before continuing.",true);
     return;
   }
-  if (!dry && !await confirmTestnetOrder()) {
+  if (!dry && !await confirmAction(
+    "Testnet order confirmation",
+    "Submit this demo order?",
+    "This will submit the current approved order to Binance Spot Testnet. No live exchange order will be placed.",
+    "Submit testnet order"
+  )) {
     setStatus("Execution cancelled; no order was submitted.");
     return;
   }
@@ -1104,7 +1120,12 @@ async function startAutopilot() {
     return;
   }
   const confirmExecution = config.allow_testnet_execution;
-  if (confirmExecution && !window.confirm("Start autonomous BUY/SELL execution on Binance Spot Testnet?")) {
+  if (confirmExecution && !await confirmAction(
+    "Autopilot confirmation",
+    "Start autonomous trading?",
+    "The autopilot may submit automatic BUY/SELL orders to Binance Spot Testnet while it is running.",
+    "Start autopilot"
+  )) {
     setStatus("Autopilot start cancelled.");
     return;
   }
@@ -1122,7 +1143,12 @@ async function startAutopilot() {
   }
 }
 async function stopAutopilot() {
-  if (!window.confirm("Stop the dashboard-managed autopilot worker?")) return;
+  if (!await confirmAction(
+    "Stop autopilot",
+    "Stop the managed worker?",
+    "The dashboard-managed autopilot worker will stop. This does not cancel orders already submitted.",
+    "Stop worker"
+  )) return;
   setButtonLoading($("stopAutopilotButton"), true);
   setStatus("Stopping the autopilot worker…");
   try {
@@ -1164,4 +1190,4 @@ refreshAutopilot().catch(() => {});
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run(app, host="127.0.0.1", port=8000)
+    uvicorn.run(app, host=DASHBOARD_HOST, port=8000)
