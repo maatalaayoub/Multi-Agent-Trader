@@ -3,10 +3,11 @@
 CSV timestamps identify candle opens. Each replay decision is timestamped at
 the candle close boundary (open timestamp plus timeframe); the candle is
 included in that snapshot because its values are then fully known. Indicator
-calculations use only the prefix ending at that candle.
+series are causal: each row's values use only that row and earlier candles.
 """
 
 import math
+from collections import deque
 from collections.abc import Iterator
 from typing import Any
 
@@ -50,17 +51,32 @@ def replay_market_snapshots(
 
     The input must be a validated, continuous ``HistoricalOHLCV`` series.
     Rows are never dropped as potentially forming: each local row is included
-    only at its computed close boundary. Early snapshots carry ``None`` for
-    unavailable indicators and ``ready=False`` until all indicators are valid.
+    only at its computed close boundary. Indicators are calculated once as
+    causal time series; each snapshot uses values at its own row. Early
+    snapshots carry ``None`` for unavailable indicators and ``ready=False``
+    until all indicators are valid.
     """
     candles, interval = _validated_candles(historical_data)
-    for end in range(1, len(candles) + 1):
-        prefix = candles.iloc[:end]
-        yield _snapshot(
+    indicator_series = _calculate_indicator_series(candles)
+    support_series = candles["low"].rolling(window=30, min_periods=1).min()
+    resistance_series = candles["high"].rolling(window=30, min_periods=1).max()
+    recent_rows = deque(maxlen=5)
+
+    for index, row in enumerate(candles.itertuples(index=False)):
+        recent_rows.append(
+            (row.timestamp, row.open, row.high, row.low, row.close, row.volume)
+        )
+        indicators = _indicators_at(index, indicator_series)
+        yield _format_snapshot(
             historical_data.symbol,
             historical_data.timeframe,
-            prefix,
             interval,
+            row.timestamp,
+            row.close,
+            indicators,
+            _latest_number(support_series.iloc[index]),
+            _latest_number(resistance_series.iloc[index]),
+            list(recent_rows),
         )
 
 
@@ -211,6 +227,91 @@ def _snapshot(
         "ready": ready,
         "readiness": "ready" if ready else "warming_up",
     }
+
+
+def _format_snapshot(
+    symbol: str,
+    timeframe: str,
+    interval: pd.Timedelta,
+    candle_open: pd.Timestamp,
+    close: float,
+    indicators: dict[str, float | None],
+    support: float | None,
+    resistance: float | None,
+    recent_rows: list[tuple[Any, float, float, float, float, float]],
+) -> dict[str, Any]:
+    ready = all(indicators[name] is not None for name in INDICATOR_COLUMNS)
+    ready = ready and support is not None and resistance is not None
+    decision_time = candle_open + interval
+    return {
+        "symbol": symbol,
+        "timeframe": timeframe,
+        "timestamp_convention": "candle_close_utc",
+        "candle_open_timestamp": _format_timestamp(candle_open),
+        "decision_timestamp": _format_timestamp(decision_time),
+        "last_closed_timestamp": _format_timestamp(decision_time),
+        "last_close_price": round(float(close), 8),
+        "indicators": indicators,
+        "support_resistance": {
+            "support": round(support, 8) if support is not None else None,
+            "resistance": round(resistance, 8) if resistance is not None else None,
+        },
+        "recent_candles": [
+            {
+                "open_timestamp": _format_timestamp(row[0]),
+                "close_timestamp": _format_timestamp(row[0] + interval),
+                "open": round(float(row[1]), 8),
+                "high": round(float(row[2]), 8),
+                "low": round(float(row[3]), 8),
+                "close": round(float(row[4]), 8),
+                "volume": round(float(row[5]), 8),
+            }
+            for row in recent_rows
+        ],
+        "ready": ready,
+        "readiness": "ready" if ready else "warming_up",
+    }
+
+
+def _calculate_indicator_series(
+    history: pd.DataFrame,
+) -> dict[str, pd.Series | None]:
+    close = history["close"]
+    macd = MACD(close=close, window_slow=26, window_fast=12, window_sign=9)
+    atr = (
+        AverageTrueRange(
+            high=history["high"],
+            low=history["low"],
+            close=close,
+            window=_ATR_WINDOW,
+        ).average_true_range()
+        if len(history) >= _ATR_WINDOW
+        else None
+    )
+    return {
+        "EMA_20": EMAIndicator(close=close, window=20).ema_indicator(),
+        "EMA_50": EMAIndicator(close=close, window=50).ema_indicator(),
+        "RSI_14": RSIIndicator(close=close, window=14).rsi(),
+        "MACD": macd.macd(),
+        "MACD_signal": macd.macd_signal(),
+        "MACD_hist": macd.macd_diff(),
+        "ATR_14": atr,
+    }
+
+
+def _indicators_at(
+    index: int,
+    indicator_series: dict[str, pd.Series | None],
+) -> dict[str, float | None]:
+    indicators: dict[str, float | None] = {}
+    for name in INDICATOR_COLUMNS:
+        values = indicator_series[name]
+        if values is None or (name == "ATR_14" and index < _ATR_WINDOW - 1):
+            value = None
+        else:
+            value = values.iloc[index]
+        indicators[name] = _round_indicator(value, name)
+    return indicators
 
 
 def _calculate_indicators(history: pd.DataFrame) -> dict[str, float | None]:

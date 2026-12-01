@@ -99,6 +99,24 @@ class OfflineBacktestRunnerTests(unittest.TestCase):
             )
         path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
+    def _write_evaluation_end_inventory_candles(self, path: Path) -> None:
+        start = datetime(2025, 1, 1, tzinfo=timezone.utc)
+        lines = ["symbol,timeframe,timestamp,open,high,low,close,volume"]
+        for index in range(62):
+            if index < 60:
+                open_price, high, low, close = 100.0, 100.5, 99.5, 100.0
+            elif index == 60:
+                open_price, high, low, close = 100.0, 103.2, 99.8, 103.0
+            else:
+                open_price, high, low, close = 103.0, 103.1, 102.8, 102.95
+            timestamp = (
+                start + timedelta(hours=index)
+            ).isoformat().replace("+00:00", "Z")
+            lines.append(
+                f"BTC/USDT,1h,{timestamp},{open_price},{high},{low},{close},1000"
+            )
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
     def _evaluation_arguments(
         self,
         candles_path: Path,
@@ -465,6 +483,182 @@ class OfflineBacktestRunnerTests(unittest.TestCase):
         self.assertIn(start, markdown)
         self.assertIn(end, markdown)
         self.assertIn("indicator context only", markdown)
+
+    def test_evaluation_end_is_final_scored_mark_with_open_inventory_valuation(self) -> None:
+        candles_path = self.root / "evaluation-end-inventory.csv"
+        self._write_evaluation_end_inventory_candles(candles_path)
+        history = load_ohlcv_csv(candles_path)
+        snapshots = list(replay_market_snapshots(history))
+        start_index = 60
+        end_index = 61
+        previous = snapshots[start_index - 1]
+        boundary = snapshots[start_index]
+        self.assertTrue(previous["ready"])
+        self.assertTrue(boundary["ready"])
+        self.assertLessEqual(
+            previous["indicators"]["EMA_20"],
+            previous["indicators"]["EMA_50"],
+        )
+        self.assertGreater(
+            boundary["indicators"]["EMA_20"],
+            boundary["indicators"]["EMA_50"],
+        )
+        start = boundary["decision_timestamp"]
+        end = snapshots[end_index]["decision_timestamp"]
+
+        output_path = self.root / "evaluation-end-inventory.json"
+        captured: dict[str, object] = {}
+        original_run = self.runner.SimulatedSpotBroker.run
+        original_build_report = self.runner.build_performance_report
+
+        def capture_run(broker, simulation_data, provider):
+            result = original_run(broker, simulation_data, provider)
+            captured["raw_result"] = result
+            return result
+
+        def capture_build_report(simulation_result, scored_data):
+            captured["scored_result"] = simulation_result
+            captured["scored_data"] = scored_data
+            return original_build_report(simulation_result, scored_data)
+
+        with (
+            patch.object(
+                self.runner.SimulatedSpotBroker,
+                "run",
+                new=capture_run,
+            ),
+            patch.object(
+                self.runner,
+                "build_performance_report",
+                new=capture_build_report,
+            ),
+        ):
+            code, _, stderr = self._invoke(
+                self._evaluation_arguments(
+                    candles_path,
+                    start,
+                    end,
+                    output_path,
+                )
+            )
+
+        self.assertEqual(code, 0, stderr)
+        raw_result = captured["raw_result"]
+        scored_result = captured["scored_result"]
+        scored_data = captured["scored_data"]
+        scored_curve = scored_result["equity_curve"]
+        scored_timestamps = [
+            point["decision_timestamp"] for point in scored_curve
+        ]
+        self.assertEqual(scored_timestamps, [start, end])
+        self.assertEqual(len(scored_data.candles), 2)
+        self.assertEqual(
+            scored_data.candles.iloc[-1]["close"],
+            history.candles.iloc[end_index]["close"],
+        )
+
+        warmup_marks = [
+            point
+            for point in raw_result["equity_curve"]
+            if point["decision_timestamp"] < start
+        ]
+        self.assertEqual(len(warmup_marks), start_index)
+        for point in warmup_marks:
+            self.assertEqual(point["fees_paid"], 0.0)
+            self.assertEqual(point["quote_cash"], 1000.0)
+            self.assertEqual(point["base_inventory"], {})
+            self.assertEqual(point["marked_equity"], 1000.0)
+
+        warmup_events = [
+            event
+            for event in raw_result["events"]
+            if (
+                event["event_type"] == "DECISION"
+                and event["decision_timestamp"] < start
+            )
+            or (
+                event["event_type"] == "SIMULATED_FILL"
+                and event["bar_open_timestamp"]
+                < snapshots[start_index]["candle_open_timestamp"]
+            )
+        ]
+        self.assertEqual(warmup_events, [])
+        decisions = [
+            event
+            for event in raw_result["events"]
+            if event["event_type"] == "DECISION"
+        ]
+        self.assertEqual(decisions[0]["decision_timestamp"], start)
+        self.assertEqual(decisions[0]["signal"], "BUY")
+        fills = [
+            event
+            for event in raw_result["events"]
+            if event["event_type"] == "SIMULATED_FILL"
+            and event["reason"] == "BUY_SIGNAL"
+        ]
+        self.assertEqual(len(fills), 1)
+        self.assertEqual(
+            fills[0]["bar_open_timestamp"],
+            snapshots[start_index + 1]["candle_open_timestamp"],
+        )
+
+        report = json.loads(output_path.read_text(encoding="utf-8"))
+        final_point = scored_curve[-1]
+        ending_state = report["ending_state"]
+        final_quantity = ending_state["base_inventory"]["BTC/USDT"]
+        self.assertGreater(final_quantity, 0.0)
+        self.assertEqual(final_point["decision_timestamp"], end)
+        self.assertEqual(
+            final_point["mark_price"],
+            history.candles.iloc[end_index]["close"],
+        )
+        self.assertAlmostEqual(
+            final_point["base_inventory"]["BTC/USDT"],
+            final_quantity,
+        )
+        self.assertEqual(
+            report["metadata"]["data_period"]["end_candle_close"],
+            end,
+        )
+        expected_equity = (
+            ending_state["quote_cash"]
+            + final_quantity * history.candles.iloc[end_index]["close"]
+        )
+        self.assertAlmostEqual(final_point["marked_equity"], expected_equity)
+        self.assertAlmostEqual(
+            ending_state["final_marked_equity"],
+            final_point["marked_equity"],
+        )
+        metrics = report["metrics"]
+        self.assertAlmostEqual(
+            metrics["final_equity_quote"],
+            final_point["marked_equity"],
+        )
+        self.assertAlmostEqual(
+            metrics["net_return_pct"],
+            (expected_equity / 1000.0 - 1.0) * 100.0,
+        )
+        equity_samples = [
+            1000.0,
+            *(point["marked_equity"] for point in scored_curve),
+        ]
+        peak = equity_samples[0]
+        expected_max_drawdown = 0.0
+        for equity in equity_samples[1:]:
+            expected_max_drawdown = min(
+                expected_max_drawdown,
+                (equity / peak - 1.0) * 100.0,
+            )
+            peak = max(peak, equity)
+        self.assertLess(expected_max_drawdown, 0.0)
+        self.assertAlmostEqual(
+            metrics["max_drawdown_pct"],
+            expected_max_drawdown,
+        )
+        self.assertAlmostEqual(
+            metrics["total_fees_quote"],
+            sum(event["fee_quote"] for event in fills),
+        )
 
     def test_evaluation_ranges_fail_closed_for_invalid_reversed_short_and_unwarmed_dates(self) -> None:
         candles_path = self.root / "trend-validation.csv"

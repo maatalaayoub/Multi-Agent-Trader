@@ -14,7 +14,12 @@ from unit_test_support import isolate_test_environment
 isolate_test_environment()
 
 from backtest.data import HistoricalOHLCV
-from backtest.replay import ReplayInputError, replay_market_snapshots
+from backtest.replay import (
+    ReplayInputError,
+    _snapshot,
+    _validated_candles,
+    replay_market_snapshots,
+)
 
 
 def _dataset(count: int, *, skip_index: int | None = None) -> HistoricalOHLCV:
@@ -73,6 +78,85 @@ class CandleReplayTests(unittest.TestCase):
         self.assertEqual(ready_run[-1]["readiness"], "ready")
         self.assertTrue(
             all(value is not None for value in ready_run[-1]["indicators"].values())
+        )
+
+    def test_single_pass_snapshots_match_prefix_reference_at_warmup_and_eval_boundaries(
+        self,
+    ) -> None:
+        history = _dataset(96)
+        actual = list(replay_market_snapshots(history))
+        candles, interval = _validated_candles(history)
+        reference = [
+            _snapshot(
+                history.symbol,
+                history.timeframe,
+                candles.iloc[:end],
+                interval,
+            )
+            for end in range(1, len(candles) + 1)
+        ]
+
+        self.assertEqual(actual, reference)
+        self.assertFalse(actual[48]["ready"])
+        self.assertTrue(actual[49]["ready"])
+
+        evaluation_start_index = 60
+        evaluation_end_index = 80
+        self.assertEqual(
+            actual[evaluation_start_index - 1],
+            reference[evaluation_start_index - 1],
+        )
+        self.assertEqual(
+            actual[evaluation_start_index],
+            reference[evaluation_start_index],
+        )
+        self.assertEqual(
+            actual[evaluation_end_index],
+            reference[evaluation_end_index],
+        )
+
+        flat_history = _dataset(55)
+        flat_candles = flat_history.candles.copy()
+        flat_candles.loc[:, ["open", "high", "low", "close"]] = [
+            100.0,
+            101.0,
+            99.0,
+            100.0,
+        ]
+        flat_history = HistoricalOHLCV(
+            symbol=flat_history.symbol,
+            timeframe=flat_history.timeframe,
+            candles=flat_candles,
+            gaps=(),
+        )
+        flat_actual = list(replay_market_snapshots(flat_history))
+        flat_validated, flat_interval = _validated_candles(flat_history)
+        flat_reference = [
+            _snapshot(
+                flat_history.symbol,
+                flat_history.timeframe,
+                flat_validated.iloc[:end],
+                flat_interval,
+            )
+            for end in range(1, len(flat_validated) + 1)
+        ]
+        self.assertEqual(flat_actual, flat_reference)
+
+        future_candles = history.candles.copy()
+        future_candles.loc[
+            evaluation_end_index + 1 :,
+            ["open", "high", "low", "close"],
+        ] = [180.0, 181.0, 179.0, 180.0]
+        future_history = HistoricalOHLCV(
+            symbol=history.symbol,
+            timeframe=history.timeframe,
+            candles=future_candles,
+            gaps=(),
+        )
+        future_snapshots = list(replay_market_snapshots(future_history))
+        self.assertEqual(
+            future_snapshots[evaluation_end_index],
+            actual[evaluation_end_index],
         )
 
     def test_snapshot_uses_explicit_close_time_and_preserves_open_timestamp(self) -> None:
