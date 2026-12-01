@@ -288,6 +288,45 @@ caller-selected local paths with
 `backtest.metrics.write_performance_report()`; no generation timestamp is
 added, so identical inputs produce identical output.
 
+## Offline command-line runner
+
+`python -m backtest.run` connects the local CSV loader, causal replay,
+timestamped decision provider, simulated Spot broker, and metrics report. It
+imports no exchange, HTTP, LLM, dashboard, autopilot, or production-execution
+modules. Decisions must be supplied by the user; the runner does not generate
+or tune a strategy and does not represent the current LLM analyst.
+
+The candle input uses the OHLCV CSV schema above. Decision JSON must be a
+top-level array of decision records with the same fields and validation rules
+described for `TimestampedDecisionProvider`. Timestamps must be UTC candle
+close times present in the candle file. CSV decisions use columns
+`symbol,timeframe,decision_timestamp,signal`; optional `confidence` and
+`risk_levels` columns are accepted, with `risk_levels` containing a JSON
+object. Missing decision timestamps are passed to the provider and fail closed
+as HOLD; extra timestamps that do not match a candle close are rejected.
+
+Example invocation (use local synthetic files, never credentials or live
+market inputs):
+
+```powershell
+.\.venv\Scripts\python.exe -m backtest.run `
+  --candles .\synthetic-candles.csv `
+  --decisions .\synthetic-decisions.json `
+  --initial-capital 1000 `
+  --quote-order-size 100 `
+  --output .\synthetic-report.json
+```
+
+The runner writes JSON to the `--output` path and Markdown beside it with the
+same basename. Existing reports are refused by default; `--overwrite` is
+required to replace report outputs and never permits overwriting either input.
+`--validate-only` validates candles, exact decision timestamps/schema, and
+simulation configuration without running the broker or writing reports. The
+reports identify input basenames, decision coverage/provenance, assumptions,
+ending open positions, and warnings that supplied decisions are not an LLM
+strategy evaluation and do not establish future profitability. This is an
+offline approximate simulation, not real-money readiness.
+
 These are deterministic summaries of approximate OHLCV fills, not exchange
 execution guarantees. OHLCV cannot reveal intrabar price paths or order-book
 liquidity. Metrics and baselines do not establish future profitability or
