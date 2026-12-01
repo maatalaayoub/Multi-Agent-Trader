@@ -63,6 +63,17 @@ MIN_CONFIDENCE = _read_int_setting("MIN_CONFIDENCE", 60)
 MIN_RISK_REWARD = _read_float_setting("MIN_RISK_REWARD", 1.5)
 MAX_ATR_PCT = _read_float_setting("MAX_ATR_PCT", 8.0)
 ALLOW_TESTNET_EXECUTION = _read_bool_setting("ALLOW_TESTNET_EXECUTION", False)
+AUTOPILOT_ENABLED = _read_bool_setting("AUTOPILOT_ENABLED", False)
+LOOP_INTERVAL_SECONDS = _read_int_setting("LOOP_INTERVAL_SECONDS", 300)
+MIN_PRICE_CHANGE_PCT_FOR_LLM = _read_float_setting(
+    "MIN_PRICE_CHANGE_PCT_FOR_LLM", 0.35
+)
+MAX_LLM_CALLS_PER_HOUR = _read_int_setting("MAX_LLM_CALLS_PER_HOUR", 20)
+REPORT_LOG_PATH = (
+    os.getenv("REPORT_LOG_PATH", "logs/autopilot_events.jsonl").strip()
+    or "logs/autopilot_events.jsonl"
+)
+REPORT_INTERVAL_MINUTES = _read_int_setting("REPORT_INTERVAL_MINUTES", 240)
 
 if not math.isfinite(RISK_PER_TRADE_PCT) or not 0 < RISK_PER_TRADE_PCT <= 100:
     raise ValueError("RISK_PER_TRADE_PCT must be greater than 0 and at most 100.")
@@ -72,3 +83,14 @@ if not math.isfinite(MIN_RISK_REWARD) or MIN_RISK_REWARD <= 0:
     raise ValueError("MIN_RISK_REWARD must be greater than 0.")
 if not math.isfinite(MAX_ATR_PCT) or MAX_ATR_PCT <= 0:
     raise ValueError("MAX_ATR_PCT must be greater than 0.")
+if LOOP_INTERVAL_SECONDS <= 0:
+    raise ValueError("LOOP_INTERVAL_SECONDS must be greater than 0.")
+if (
+    not math.isfinite(MIN_PRICE_CHANGE_PCT_FOR_LLM)
+    or MIN_PRICE_CHANGE_PCT_FOR_LLM < 0
+):
+    raise ValueError("MIN_PRICE_CHANGE_PCT_FOR_LLM must not be negative.")
+if MAX_LLM_CALLS_PER_HOUR <= 0:
+    raise ValueError("MAX_LLM_CALLS_PER_HOUR must be greater than 0.")
+if REPORT_INTERVAL_MINUTES <= 0:
+    raise ValueError("REPORT_INTERVAL_MINUTES must be greater than 0.")

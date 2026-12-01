@@ -129,6 +129,19 @@ def execute_demo_order(
         exchange = _new_exchange(authenticated=True)
         markets = exchange.load_markets()
         amount, cost = _prepare_order(exchange, markets, symbol, amount, price, quote_cap)
+        if side == "sell":
+            base_asset = symbol.split("/")[0]
+            balance = exchange.fetch_balance()
+            free_balances = balance.get("free") if isinstance(balance, Mapping) else None
+            free_amount = (
+                _positive_number(free_balances.get(base_asset))
+                if isinstance(free_balances, Mapping)
+                else None
+            )
+            if free_amount is None or amount > free_amount + 1e-12:
+                raise ExecutionValidationError(
+                    "Available base-asset balance is insufficient for this SELL."
+                )
         order = exchange.create_order(symbol, "market", side, amount)
     except ccxt.BaseError as error:
         return _result(

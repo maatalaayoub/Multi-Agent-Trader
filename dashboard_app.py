@@ -11,10 +11,12 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 
+import autopilot as autopilot_service
 from agents.risk_manager import evaluate_risk
 from agents.technical_analyst import analyze_market
 from config import (
     ALLOW_TESTNET_EXECUTION,
+    AUTOPILOT_ENABLED,
     DEFAULT_SYMBOL,
     DEFAULT_TIMEFRAME,
     EXCHANGE_API_KEY,
@@ -41,6 +43,7 @@ app = FastAPI(
     title="Multi-Agent Demo Trading Dashboard",
     docs_url=None,
     redoc_url=None,
+    openapi_url=None,
 )
 
 
@@ -64,6 +67,7 @@ def dashboard_config() -> dict[str, Any]:
     return {
         "use_testnet": USE_TESTNET,
         "allow_testnet_execution": ALLOW_TESTNET_EXECUTION,
+        "autopilot_enabled": AUTOPILOT_ENABLED,
         "execution_available": execute_demo_order is not None,
     }
 
@@ -75,6 +79,25 @@ def dashboard_state() -> dict[str, Any]:
             "latest_run": LATEST_RUN,
             "recent_logs": list(reversed(RECENT_LOGS)),
         }
+
+
+@app.get("/api/autopilot")
+def autopilot_state() -> dict[str, Any]:
+    return {
+        "status": autopilot_service.get_autopilot_status(),
+        "recent_events": autopilot_service.read_recent_events(limit=20),
+        "latest_report": autopilot_service.read_latest_report(),
+    }
+
+
+@app.post("/api/autopilot/report")
+def generate_autopilot_report() -> dict[str, Any]:
+    try:
+        return autopilot_service.build_periodic_report(hours=24)
+    except (autopilot_service.EventLogError, ValueError):
+        raise HTTPException(
+            status_code=502, detail="Could not generate the autopilot report."
+        ) from None
 
 
 @app.get("/api/balances")
@@ -115,6 +138,13 @@ def demo_balances() -> dict[str, Any]:
             "message": f"Testnet balance lookup failed ({type(error).__name__}).",
         }
 
+    if not isinstance(balance, Mapping):
+        return {
+            "available": False,
+            "testnet": True,
+            "assets": empty_assets,
+            "message": "Testnet balance response was invalid.",
+        }
     free_balances = balance.get("free") or {}
     total_balances = balance.get("total") or {}
     if not isinstance(free_balances, Mapping):
@@ -225,7 +255,14 @@ def _run_execution(dry_run: bool, confirm: bool) -> dict[str, Any]:
         dry_run=dry_run,
     )
     action = "Dry-run order" if dry_run else "Testnet order"
-    _append_log(action, result.get("status", "UNKNOWN"), result.get("reasons", []))
+    details = list(result.get("reasons", []))
+    if result.get("order_id") is not None:
+        details.append(f"Order ID: {result['order_id']}")
+    if result.get("amount") is not None:
+        details.append(f"Amount: {result['amount']}")
+    if result.get("estimated_cost") is not None:
+        details.append(f"Estimated cost: {result['estimated_cost']}")
+    _append_log(action, result.get("status", "UNKNOWN"), details)
     return result
 
 
@@ -348,6 +385,8 @@ DASHBOARD_HTML = r"""<!doctype html>
       <div class="row"><span>Confidence</span><strong id="confidence">—</strong></div>
       <div class="row"><span>Rationale</span><span id="rationale">Run analysis to view.</span></div>
       <div class="row"><span>Risk levels</span><span id="riskLevels">—</span></div>
+      <h3 class="subtle">Key observations</h3>
+      <ul class="list" id="observations"></ul>
     </article>
     <article class="panel span-7">
       <h2>Risk Manager</h2>
@@ -361,11 +400,23 @@ DASHBOARD_HTML = r"""<!doctype html>
         <table><thead><tr><th>Time (UTC)</th><th>Action</th><th>Status</th><th>Details</th></tr></thead><tbody id="logRows"><tr><td colspan="4" class="subtle">No activity yet.</td></tr></tbody></table>
       </div>
     </article>
+    <article class="panel span-12">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
+        <div><h2>Autopilot &amp; continuous report</h2><p class="subtle" id="autopilotStatus">Checking worker status…</p></div>
+        <button id="generateReportButton">Generate Report Now / Refresh</button>
+      </div>
+      <div class="metrics" id="reportMetrics"></div>
+      <p class="subtle" id="portfolioReport"></p>
+      <h3 class="subtle">Persistent autopilot events</h3>
+      <div class="table-wrap">
+        <table><thead><tr><th>Time (UTC)</th><th>Symbol / timeframe</th><th>Event</th><th>Signal / risk</th><th>Execution</th></tr></thead><tbody id="autopilotRows"><tr><td colspan="5" class="subtle">No persistent events yet.</td></tr></tbody></table>
+      </div>
+    </article>
   </section>
 </main>
 <script>
 const $ = id => document.getElementById(id);
-let config = {allow_testnet_execution:false, use_testnet:true, execution_available:false};
+let config = {allow_testnet_execution:false, use_testnet:true, autopilot_enabled:false, execution_available:false};
 let latest = null;
 function text(id, value) { $(id).textContent = value == null || value === "" ? "—" : String(value); }
 function fmt(value, digits=6) {
@@ -434,6 +485,13 @@ function renderLatest(data) {
   text("rationale", ta.rationale || "—");
   const levels = ta.risk_levels || {};
   text("riskLevels", `Entry ${fmt(levels.suggested_entry,8)} · SL ${fmt(levels.stop_loss,8)} · TP ${fmt(levels.take_profit,8)}`);
+  const observationRoot = $("observations");
+  observationRoot.replaceChildren();
+  for (const observation of (ta.key_observations || [])) {
+    const item = document.createElement("li");
+    item.textContent = observation;
+    observationRoot.append(item);
+  }
 
   const risk = data.risk_decision || {};
   const riskRoot = $("riskMetrics");
@@ -481,10 +539,60 @@ function renderLogs(rows) {
     body.append(row);
   }
 }
+function renderAutopilot(data) {
+  const status = data.status || {};
+  text("autopilotStatus", `Worker ${status.worker_status || "UNKNOWN"} · configured ${status.enabled ? "ON" : "OFF"} · ${status.last_cycle_at ? "last cycle " + status.last_cycle_at : "no cycle recorded"}`);
+  const report = data.latest_report;
+  const metrics = $("reportMetrics");
+  metrics.replaceChildren();
+  if (report) {
+    for (const [label,value] of [
+      ["Cycles (24h)",report.total_cycles],["LLM calls",report.llm_calls],
+      ["Skipped / saved",report.token_saved_cycles],["Demo buys",report.executed_demo_buys],
+      ["Demo sells",report.executed_demo_sells],["Portfolio USDT",report.testnet_portfolio && report.testnet_portfolio.portfolio_value_quote]
+    ]) metric(metrics,label,value);
+    text("portfolioReport", `Report generated ${report.generated_at || "—"} · ${report.testnet_portfolio && report.testnet_portfolio.reason ? report.testnet_portfolio.reason : "Portfolio value is an estimate based on available Testnet ticker prices."}`);
+  } else {
+    text("portfolioReport","No report generated yet. Use Generate Report Now / Refresh.");
+  }
+  const body = $("autopilotRows");
+  body.replaceChildren();
+  const events = data.recent_events || [];
+  if (!events.length) {
+    const row = document.createElement("tr");
+    const cell = document.createElement("td");
+    cell.colSpan = 5;
+    cell.className = "subtle";
+    cell.textContent = "No persistent events yet.";
+    row.append(cell);
+    body.append(row);
+    return;
+  }
+  for (const entry of events) {
+    const risk = entry.risk_decision || {};
+    const riskName = typeof risk === "object" ? risk.decision : risk;
+    const row = document.createElement("tr");
+    for (const value of [
+      entry.timestamp,
+      `${entry.symbol || "—"} · ${entry.timeframe || "—"}`,
+      entry.event_type === "TOKEN_SAVED" ? `TOKEN_SAVED · ${entry.token_saved_reason || "—"}` : entry.event_type,
+      `${entry.signal || "—"} · ${riskName || "—"}`,
+      entry.execution_status
+    ]) {
+      const cell = document.createElement("td");
+      cell.textContent = value || "—";
+      row.append(cell);
+    }
+    body.append(row);
+  }
+}
 async function refreshState() {
   const state = await request("/api/state");
   if (state.latest_run) renderLatest(state.latest_run);
   renderLogs(state.recent_logs);
+}
+async function refreshAutopilot() {
+  renderAutopilot(await request("/api/autopilot"));
 }
 async function refreshBalances() {
   try { renderBalances(await request("/api/balances")); }
@@ -492,7 +600,9 @@ async function refreshBalances() {
 }
 async function loadConfig() {
   config = await request("/api/config");
-  text("environmentBadge", config.use_testnet ? "BINANCE SPOT TESTNET" : "TESTNET DISABLED");
+  const execText = config.allow_testnet_execution ? "EXECUTION OPTED IN" : "EXECUTION OFF";
+  const autopilotText = config.autopilot_enabled ? "AUTOPILOT ON" : "AUTOPILOT OFF";
+  text("environmentBadge", `${config.use_testnet ? "BINANCE SPOT TESTNET" : "TESTNET DISABLED"} · ${execText} · ${autopilotText}`);
   $("executeButton").disabled = !config.execution_available;
   updateExecutionControls();
 }
@@ -509,6 +619,7 @@ async function runAnalysis() {
     const data = await request("/api/analyze",{symbol:$("symbol").value,timeframe:$("timeframe").value});
     renderLatest(data);
     await refreshState();
+    await refreshAutopilot();
     await refreshBalances();
     setStatus("Analysis and risk check complete.");
   } catch (error) { setStatus(error.message,true); }
@@ -519,6 +630,7 @@ async function dryRun() {
   try {
     const result = await request("/api/dry-run",{});
     await refreshState();
+    await refreshAutopilot();
     setStatus(`${result.status}: ${(result.reasons || []).join(" ")}`);
   } catch (error) { setStatus(error.message,true); }
 }
@@ -533,18 +645,31 @@ async function executeFromControl() {
   try {
     const result = await request("/api/execute",{dry_run:dry,confirm:!dry && confirm});
     await refreshState();
+    await refreshAutopilot();
     if (result.status === "EXECUTED") await refreshBalances();
     setStatus(`${result.status}: ${(result.reasons || []).join(" ")}`,result.status === "FAILED");
   } catch (error) { setStatus(error.message,true); }
+}
+async function generateReport() {
+  $("generateReportButton").disabled = true;
+  setStatus("Generating the 24-hour report and refreshing Testnet portfolio…");
+  try {
+    await request("/api/autopilot/report",{});
+    await refreshAutopilot();
+    setStatus("Autopilot report generated and refreshed.");
+  } catch (error) { setStatus(error.message,true); }
+  finally { $("generateReportButton").disabled = false; }
 }
 $("analyzeButton").addEventListener("click",runAnalysis);
 $("dryRunButton").addEventListener("click",dryRun);
 $("executeButton").addEventListener("click",executeFromControl);
 $("dryRunToggle").addEventListener("change",updateExecutionControls);
 $("confirmToggle").addEventListener("change",updateExecutionControls);
+$("generateReportButton").addEventListener("click",generateReport);
 loadConfig().catch(error => setStatus(error.message,true));
 refreshBalances();
 refreshState().catch(() => {});
+refreshAutopilot().catch(() => {});
 </script>
 </body>
 </html>"""

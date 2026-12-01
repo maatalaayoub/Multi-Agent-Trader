@@ -13,6 +13,7 @@ class FakeExchange:
     def __init__(self) -> None:
         self.sandbox = False
         self.create_order_calls = 0
+        self.balance = {"free": {"BTC": 0.0001}}
 
     def set_sandbox_mode(self, enabled: bool) -> None:
         self.sandbox = enabled
@@ -33,6 +34,9 @@ class FakeExchange:
     def create_order(self, *args, **kwargs):
         self.create_order_calls += 1
         raise AssertionError("Dry-run must never submit an order.")
+
+    def fetch_balance(self) -> dict:
+        return self.balance
 
 
 def _approved_sample(price: float = 60000.0) -> dict:
@@ -78,10 +82,36 @@ def _run_safety_checks() -> dict:
         )
     assert dry_run_result["status"] == "DRY_RUN"
     assert fake_exchange.sandbox and fake_exchange.create_order_calls == 0
+
+    sell_decision = {
+        **_approved_sample(),
+        "source_signal": "SELL",
+    }
+    sell_exchange = FakeExchange()
+    with (
+        patch("agents.execution_agent.USE_TESTNET", True),
+        patch("agents.execution_agent.ALLOW_TESTNET_EXECUTION", True),
+        patch("agents.execution_agent.EXCHANGE_API_KEY", "test-key"),
+        patch("agents.execution_agent.EXCHANGE_SECRET_KEY", "test-secret"),
+        patch("agents.execution_agent.ccxt.binance", return_value=sell_exchange),
+    ):
+        sell_balance_result = execute_demo_order(
+            sell_decision,
+            market_snapshot={
+                "symbol": "BTC/USDT",
+                "timeframe": "1h",
+                "last_close_price": 60000.0,
+            },
+            dry_run=False,
+        )
+    assert sell_balance_result["status"] == "FAILED"
+    assert "base-asset balance" in sell_balance_result["reasons"][0]
+    assert sell_exchange.create_order_calls == 0
     return {
         "hold": hold_result,
         "execution_disabled": disabled_result,
         "dry_run": dry_run_result,
+        "insufficient_sell_balance": sell_balance_result,
     }
 
 
