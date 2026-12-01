@@ -7,6 +7,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
+from unit_test_support import isolate_test_environment
+
+isolate_test_environment()
+
 import autopilot
 
 
@@ -50,6 +54,11 @@ class FakeExchange:
 
 class AutopilotTests(unittest.TestCase):
     def setUp(self) -> None:
+        self.fixed_now = datetime(2025, 1, 1, 12, 0, tzinfo=timezone.utc)
+        clock_patch = patch.object(autopilot, "_utc_now", return_value=self.fixed_now)
+        clock_patch.start()
+        self.addCleanup(clock_patch.stop)
+
         self.temp_dir = tempfile.TemporaryDirectory()
         root = Path(self.temp_dir.name)
         self.events_path = root / "events.jsonl"
@@ -70,7 +79,7 @@ class AutopilotTests(unittest.TestCase):
     def _prior_analysis_event(self, candle: str) -> dict:
         return {
             "event_type": "CYCLE",
-            "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+            "timestamp": autopilot._utc_now().isoformat().replace("+00:00", "Z"),
             "symbol": "BTC/USDT",
             "timeframe": "1h",
             "candle_timestamp": candle,
@@ -192,7 +201,7 @@ class AutopilotTests(unittest.TestCase):
         self.assertEqual(event["execution_status"], "FAILED")
 
     def test_periodic_report_summarizes_events_and_writes_json_and_markdown(self) -> None:
-        now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        now = autopilot._utc_now().isoformat().replace("+00:00", "Z")
         autopilot.append_event(
             {
                 "event_type": "LLM_ATTEMPT",

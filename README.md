@@ -79,23 +79,25 @@ Use **Run Analysis & Risk Check** for the market → analyst → risk pipeline, 
 order submission requires the Testnet execution opt-in and explicit
 confirmation.
 
-## Manual analysis and checks
+## Manual analysis and integration checks
 
-These scripts run the corresponding part of the project:
+Use the dashboard's **Run Analysis & Risk Check** control for a manual market
+data → technical analyst → risk manager run. Unit-test files named
+`test_market_data.py`, `test_technical_agent.py`, and `test_risk_agent.py` use
+local fixtures and mocks; running them does not fetch candles or call an LLM.
+
+`test_connection.py` is a separate, manually invoked integration check. Running
+it loads `.env` and contacts Binance Spot Testnet to fetch the configured
+account balance:
 
 ```powershell
 .\.venv\Scripts\python.exe test_connection.py
-.\.venv\Scripts\python.exe test_market_data.py
-.\.venv\Scripts\python.exe test_technical_agent.py
-.\.venv\Scripts\python.exe test_risk_agent.py
 ```
 
-These are integration-style scripts and may contact external services:
-`test_connection.py` uses configured credentials to fetch a Binance Spot
-Testnet balance; the market-data and technical/risk scripts fetch Binance
-market data, and the technical/risk scripts can call the configured LLM.
-`test_risk_agent.py` uses a fixed sample quote balance of `1000.0` for its
-analysis risk evaluation. None of these scripts intentionally submits orders.
+It is not executed by the unit-test command below. The
+`test_execution_agent.py --live-testnet` option is also outside the unit suite
+and can submit a Testnet order when execution is explicitly enabled; do not use
+that option for routine tests.
 
 ## Autopilot
 
@@ -127,16 +129,17 @@ dashboard-managed worker; closing the browser does not stop that worker.
 
 ## Tests
 
-Run the focused offline safety and autopilot tests with:
+Run the complete offline unit-test suite with:
 
 ```powershell
-.\.venv\Scripts\python.exe -m unittest -v test_dashboard_autopilot test_autopilot test_execution_agent
+.\.venv\Scripts\python.exe -m unittest discover -v
 ```
 
-These unit tests mock process creation and exchange access. They do not contact
-Binance or submit orders. Do not pass `--live-testnet` to
-`test_execution_agent.py` unless intentionally testing an order on Spot
-Testnet; that option can submit one.
+The tests isolate configuration from local `.env` values and use mocked
+exchange, HTTP, LLM, process, clock, and filesystem behavior. They make no
+external network requests and submit no orders. `test_connection.py` has a
+manual integration entry point; unittest discovery imports the module but does
+not invoke that entry point.
 
 ## Safety and limitations
 

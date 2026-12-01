@@ -5,6 +5,10 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from unit_test_support import isolate_test_environment
+
+isolate_test_environment()
+
 from fastapi import HTTPException
 
 import dashboard_app

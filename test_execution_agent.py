@@ -2,8 +2,14 @@
 
 import argparse
 import json
+import sys
 import unittest
 from unittest.mock import patch
+
+from unit_test_support import isolate_test_environment
+
+if __name__ != "__main__" or "--live-testnet" not in sys.argv:
+    isolate_test_environment()
 
 from agents import execute_demo_order
 from config import ALLOW_TESTNET_EXECUTION, MIN_RISK_REWARD
@@ -40,6 +46,17 @@ class FakeExchange:
         return self.balance
 
 
+class OrderRecordingExchange(FakeExchange):
+    def __init__(self) -> None:
+        super().__init__()
+        self.orders = []
+
+    def create_order(self, symbol: str, order_type: str, side: str, amount: float) -> dict:
+        self.create_order_calls += 1
+        self.orders.append((symbol, order_type, side, amount))
+        return {"id": "mock-order-1"}
+
+
 def _approved_sample(price: float = 60000.0) -> dict:
     base_size = 0.001
     return {
@@ -56,6 +73,19 @@ def _approved_sample(price: float = 60000.0) -> dict:
 
 
 class ExecutionSafetyTests(unittest.TestCase):
+    def test_hold_decision_skips_without_initializing_exchange(self) -> None:
+        decision = {
+            "symbol": "BTC/USDT",
+            "decision": "HOLD",
+            "approved": False,
+            "source_signal": "HOLD",
+        }
+        with patch("agents.execution_agent.ccxt.binance") as binance:
+            result = execute_demo_order(decision)
+
+        self.assertEqual(result["status"], "SKIPPED")
+        binance.assert_not_called()
+
     def test_execution_skips_when_testnet_execution_is_not_enabled(self) -> None:
         with (
             patch("agents.execution_agent.USE_TESTNET", True),
@@ -91,6 +121,73 @@ class ExecutionSafetyTests(unittest.TestCase):
 
         self.assertEqual(result["status"], "SKIPPED")
         binance.assert_not_called()
+
+    def test_dry_run_validates_with_fake_exchange_without_submitting(self) -> None:
+        exchange = FakeExchange()
+        with (
+            patch("agents.execution_agent.USE_TESTNET", True),
+            patch("agents.execution_agent.ccxt.binance", return_value=exchange),
+        ):
+            result = execute_demo_order(
+                _approved_sample(),
+                market_snapshot={
+                    "symbol": "BTC/USDT",
+                    "timeframe": "1h",
+                    "last_close_price": 60000.0,
+                },
+                dry_run=True,
+            )
+
+        self.assertEqual(result["status"], "DRY_RUN")
+        self.assertTrue(exchange.sandbox)
+        self.assertEqual(exchange.create_order_calls, 0)
+
+    def test_enabled_execution_submits_only_to_recording_fake(self) -> None:
+        exchange = OrderRecordingExchange()
+        with (
+            patch("agents.execution_agent.USE_TESTNET", True),
+            patch("agents.execution_agent.ALLOW_TESTNET_EXECUTION", True),
+            patch("agents.execution_agent.EXCHANGE_API_KEY", "unit-test-key"),
+            patch("agents.execution_agent.EXCHANGE_SECRET_KEY", "unit-test-secret"),
+            patch("agents.execution_agent.ccxt.binance", return_value=exchange),
+        ):
+            result = execute_demo_order(
+                _approved_sample(),
+                market_snapshot={
+                    "symbol": "BTC/USDT",
+                    "timeframe": "1h",
+                    "last_close_price": 60000.0,
+                },
+                dry_run=False,
+            )
+
+        self.assertEqual(result["status"], "EXECUTED")
+        self.assertEqual(result["order_id"], "mock-order-1")
+        self.assertEqual(exchange.orders, [("BTC/USDT", "market", "buy", 0.001)])
+        self.assertTrue(exchange.sandbox)
+
+    def test_sell_without_sufficient_base_balance_never_submits(self) -> None:
+        exchange = FakeExchange()
+        decision = {**_approved_sample(), "source_signal": "SELL"}
+        with (
+            patch("agents.execution_agent.USE_TESTNET", True),
+            patch("agents.execution_agent.ALLOW_TESTNET_EXECUTION", True),
+            patch("agents.execution_agent.EXCHANGE_API_KEY", "unit-test-key"),
+            patch("agents.execution_agent.EXCHANGE_SECRET_KEY", "unit-test-secret"),
+            patch("agents.execution_agent.ccxt.binance", return_value=exchange),
+        ):
+            result = execute_demo_order(
+                decision,
+                market_snapshot={
+                    "symbol": "BTC/USDT",
+                    "timeframe": "1h",
+                    "last_close_price": 60000.0,
+                },
+            )
+
+        self.assertEqual(result["status"], "FAILED")
+        self.assertIn("base-asset balance", result["reasons"][0])
+        self.assertEqual(exchange.create_order_calls, 0)
 
 
 def _run_safety_checks() -> dict:
