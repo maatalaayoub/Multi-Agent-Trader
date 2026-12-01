@@ -128,6 +128,43 @@ def _run(
     return result, build_performance_report(result, history)
 
 
+def _synthetic_snapshots(
+    history: HistoricalOHLCV,
+    ema_pairs: list[tuple[float, float]],
+) -> list[dict[str, object]]:
+    snapshots = list(replay_market_snapshots(history))
+    if len(snapshots) != len(ema_pairs):
+        raise AssertionError("Synthetic EMA values must align with replay snapshots.")
+    for snapshot, (ema_20, ema_50) in zip(snapshots, ema_pairs):
+        indicators = dict(snapshot["indicators"])
+        indicators.update(
+            {
+                "EMA_20": ema_20,
+                "EMA_50": ema_50,
+                "ATR_14": 1.0,
+            }
+        )
+        snapshot["ready"] = True
+        snapshot["indicators"] = indicators
+    return snapshots
+
+
+def _run_with_snapshots(
+    history: HistoricalOHLCV,
+    snapshots: list[dict[str, object]],
+    config: SpotSimulationConfig,
+) -> dict[str, object]:
+    provider = DeterministicTechnicalBaselineProvider(
+        symbol=SYMBOL,
+        timeframe=TIMEFRAME,
+    )
+    with patch(
+        "backtest.simulator.replay_market_snapshots",
+        return_value=snapshots,
+    ):
+        return SimulatedSpotBroker(config).run(history, provider)
+
+
 def _decision_events(result: dict[str, object]) -> list[dict[str, object]]:
     return [
         event
@@ -257,6 +294,65 @@ class DeterministicTechnicalBaselineTests(unittest.TestCase):
         self.assertEqual(report["metrics"]["trade_count"], 0)
         self.assertEqual(report["metrics"]["open_trade_count"], 0)
 
+    def test_rejected_buy_then_explicit_bearish_cross_stays_flat(self) -> None:
+        history = _history([100.0] * 4, range_size=1.0)
+        snapshots = _synthetic_snapshots(
+            history,
+            [
+                (99.0, 100.0),
+                (101.0, 100.0),
+                (99.0, 100.0),
+                (98.0, 100.0),
+            ],
+        )
+
+        self.assertLessEqual(
+            snapshots[0]["indicators"]["EMA_20"],
+            snapshots[0]["indicators"]["EMA_50"],
+        )
+        self.assertGreater(
+            snapshots[1]["indicators"]["EMA_20"],
+            snapshots[1]["indicators"]["EMA_50"],
+        )
+        self.assertGreaterEqual(
+            snapshots[1]["indicators"]["EMA_20"],
+            snapshots[1]["indicators"]["EMA_50"],
+        )
+        self.assertLess(
+            snapshots[2]["indicators"]["EMA_20"],
+            snapshots[2]["indicators"]["EMA_50"],
+        )
+
+        result = _run_with_snapshots(
+            history,
+            snapshots,
+            _config(
+                initial_capital=100.0,
+                quote_order_size=100.0,
+                taker_fee_rate=0.01,
+            ),
+        )
+        decisions = _decision_events(result)
+        rejected_buys = _fill_events(result, reason="BUY_SIGNAL")
+
+        self.assertEqual(decisions[1]["signal"], "BUY")
+        self.assertEqual(decisions[1]["outcome"], "QUEUED_NEXT_OPEN")
+        self.assertEqual(len(rejected_buys), 1)
+        self.assertEqual(rejected_buys[0]["status"], "REJECTED")
+        self.assertEqual(
+            rejected_buys[0]["decision_timestamp"],
+            snapshots[1]["decision_timestamp"],
+        )
+        self.assertEqual(
+            rejected_buys[0]["bar_open_timestamp"],
+            snapshots[2]["candle_open_timestamp"],
+        )
+        self.assertEqual(rejected_buys[0]["base_inventory_after"], 0.0)
+        self.assertEqual(decisions[2]["signal"], "HOLD")
+        self.assertEqual(result["base_inventory"], {})
+        self.assertEqual(result["quote_cash"], 100.0)
+        self.assertFalse(any(event["signal"] == "SELL" for event in decisions))
+
     def test_partial_buy_is_sold_using_actual_inventory(self) -> None:
         prices = _trend_prices()
         history = _history(prices)
@@ -301,6 +397,94 @@ class DeterministicTechnicalBaselineTests(unittest.TestCase):
         )
         self.assertEqual(result["base_inventory"], {})
         self.assertEqual(report["metrics"]["trade_count"], 1)
+
+    def test_protective_close_blocks_bullish_cross_buy_until_later_close(self) -> None:
+        history = _history([100.0] * 7, range_size=1.0)
+        candles = history.candles.copy()
+        candles.loc[3, ["open", "high", "low", "close"]] = [
+            97.0,
+            100.0,
+            96.0,
+            99.0,
+        ]
+        history = _with_candles(history, candles)
+        snapshots = _synthetic_snapshots(
+            history,
+            [
+                (99.0, 100.0),
+                (101.0, 100.0),
+                (99.0, 100.0),
+                (101.0, 100.0),
+                (99.0, 100.0),
+                (101.0, 100.0),
+                (102.0, 100.0),
+            ],
+        )
+
+        self.assertLessEqual(
+            snapshots[0]["indicators"]["EMA_20"],
+            snapshots[0]["indicators"]["EMA_50"],
+        )
+        self.assertGreater(
+            snapshots[1]["indicators"]["EMA_20"],
+            snapshots[1]["indicators"]["EMA_50"],
+        )
+        self.assertLess(
+            snapshots[2]["indicators"]["EMA_20"],
+            snapshots[2]["indicators"]["EMA_50"],
+        )
+        self.assertLessEqual(
+            snapshots[2]["indicators"]["EMA_20"],
+            snapshots[2]["indicators"]["EMA_50"],
+        )
+        self.assertGreater(
+            snapshots[3]["indicators"]["EMA_20"],
+            snapshots[3]["indicators"]["EMA_50"],
+        )
+
+        result = _run_with_snapshots(history, snapshots, _config())
+        decisions = _decision_events(result)
+        stop_exits = _fill_events(result, reason="STOP_LOSS")
+        rejected_sells = [
+            event
+            for event in _fill_events(result, reason="SELL_SIGNAL")
+            if event["status"] == "REJECTED"
+        ]
+        buy_fills = _fill_events(result, reason="BUY_SIGNAL")
+
+        self.assertEqual(len(stop_exits), 1)
+        self.assertEqual(stop_exits[0]["status"], "FILLED")
+        self.assertEqual(stop_exits[0]["base_inventory_after"], 0.0)
+        self.assertEqual(
+            stop_exits[0]["bar_open_timestamp"],
+            snapshots[3]["candle_open_timestamp"],
+        )
+        self.assertEqual(len(rejected_sells), 1)
+        self.assertEqual(rejected_sells[0]["base_inventory_after"], 0.0)
+        self.assertEqual(decisions[3]["signal"], "HOLD")
+        self.assertEqual(decisions[3]["outcome"], "HOLD")
+        self.assertFalse(
+            any(
+                event["reason"] == "BUY_SIGNAL"
+                and event["bar_open_timestamp"]
+                == snapshots[3]["candle_open_timestamp"]
+                for event in buy_fills
+            )
+        )
+
+        self.assertEqual(decisions[5]["signal"], "BUY")
+        self.assertEqual(decisions[5]["outcome"], "QUEUED_NEXT_OPEN")
+        later_buy = next(
+            event
+            for event in buy_fills
+            if event["decision_timestamp"] == snapshots[5]["decision_timestamp"]
+        )
+        self.assertEqual(later_buy["status"], "FILLED")
+        self.assertEqual(
+            later_buy["bar_open_timestamp"],
+            snapshots[6]["candle_open_timestamp"],
+        )
+        self.assertEqual(result["base_inventory"][SYMBOL], later_buy["filled_quantity"])
 
     def test_partial_protective_exit_holds_until_broker_clears_pending_state(self) -> None:
         prices = _trend_prices()
