@@ -1,4 +1,4 @@
-"""Offline tests for the fixed deterministic technical benchmark."""
+"""Offline broker-interaction tests for the deterministic technical baseline."""
 
 import socket
 import unittest
@@ -13,14 +13,10 @@ isolate_test_environment()
 
 from backtest.baselines import (
     BASELINE_METADATA,
-    generate_baseline_decisions,
+    DeterministicTechnicalBaselineProvider,
 )
 from backtest.data import HistoricalOHLCV
-from backtest.decisions import TimestampedDecisionProvider
-from backtest.metrics import (
-    build_performance_report,
-    render_performance_report_markdown,
-)
+from backtest.metrics import build_performance_report, render_performance_report_markdown
 from backtest.replay import replay_market_snapshots
 from backtest.simulator import SimulatedSpotBroker, SpotSimulationConfig
 
@@ -30,19 +26,26 @@ TIMEFRAME = "1h"
 START = datetime(2025, 1, 1, tzinfo=timezone.utc)
 
 
-def _history(prices: list[float]) -> HistoricalOHLCV:
+def _history(
+    prices: list[float],
+    *,
+    volumes: list[float] | None = None,
+    range_size: float = 10.0,
+) -> HistoricalOHLCV:
+    if volumes is None:
+        volumes = [100_000.0] * len(prices)
     rows = []
-    for index, close in enumerate(prices):
+    for index, (close, volume) in enumerate(zip(prices, volumes)):
         rows.append(
             {
                 "symbol": SYMBOL,
                 "timeframe": TIMEFRAME,
                 "timestamp": START + timedelta(hours=index),
                 "open": close,
-                "high": close + 1.0,
-                "low": close - 1.0,
+                "high": close + range_size,
+                "low": close - range_size,
                 "close": close,
-                "volume": 100_000.0,
+                "volume": volume,
             }
         )
     candles = pd.DataFrame(rows)
@@ -55,11 +58,107 @@ def _history(prices: list[float]) -> HistoricalOHLCV:
     )
 
 
-def _trend_history() -> HistoricalOHLCV:
+def _trend_prices() -> list[float]:
     prices = [100.0] * 50
     prices.extend(100.0 + 2.0 * step for step in range(1, 31))
     prices.extend(160.0 - 2.0 * step for step in range(1, 41))
-    return _history(prices)
+    return prices
+
+
+def _reversal_prices() -> list[float]:
+    prices = [100.0] * 50
+    prices.extend(100.0 + 2.0 * step for step in range(1, 31))
+    prices.extend(160.0 - step for step in range(1, 36))
+    prices.extend(125.0 + step for step in range(1, 41))
+    return prices
+
+
+def _cross_indices(
+    history: HistoricalOHLCV,
+) -> tuple[int, int, int | None]:
+    snapshots = list(replay_market_snapshots(history))
+    crosses_up = []
+    crosses_down = []
+    previous_up_index = None
+    for index in range(1, len(snapshots)):
+        previous = snapshots[index - 1]["indicators"]
+        current = snapshots[index]["indicators"]
+        if not snapshots[index - 1]["ready"] or not snapshots[index]["ready"]:
+            continue
+        if (
+            previous["EMA_20"] <= previous["EMA_50"]
+            and current["EMA_20"] > current["EMA_50"]
+        ):
+            crosses_up.append(index)
+        if previous["EMA_20"] >= previous["EMA_50"] and (
+            current["EMA_20"] < current["EMA_50"]
+        ):
+            crosses_down.append(index)
+    first_up = crosses_up[0]
+    first_down = next(index for index in crosses_down if index > first_up)
+    later_up = next(
+        (index for index in crosses_up if index > first_down),
+        None,
+    )
+    return first_up, first_down, later_up
+
+
+def _config(**overrides: float) -> SpotSimulationConfig:
+    values: dict[str, float] = {
+        "initial_capital": 1_000.0,
+        "quote_order_size": 100.0,
+        "taker_fee_rate": 0.0,
+        "spread_bps": 0.0,
+        "slippage_bps": 0.0,
+        "max_participation_fraction": 1.0,
+    }
+    values.update(overrides)
+    return SpotSimulationConfig(**values)
+
+
+def _run(
+    history: HistoricalOHLCV,
+    config: SpotSimulationConfig | None = None,
+) -> tuple[dict[str, object], dict[str, object]]:
+    provider = DeterministicTechnicalBaselineProvider(
+        symbol=SYMBOL,
+        timeframe=TIMEFRAME,
+    )
+    result = SimulatedSpotBroker(config or _config()).run(history, provider)
+    return result, build_performance_report(result, history)
+
+
+def _decision_events(result: dict[str, object]) -> list[dict[str, object]]:
+    return [
+        event
+        for event in result["events"]
+        if event["event_type"] == "DECISION"
+    ]
+
+
+def _fill_events(
+    result: dict[str, object],
+    *,
+    reason: str | None = None,
+) -> list[dict[str, object]]:
+    return [
+        event
+        for event in result["events"]
+        if event["event_type"] == "SIMULATED_FILL"
+        and (reason is None or event["reason"] == reason)
+    ]
+
+
+def _with_candles(
+    history: HistoricalOHLCV,
+    candles: pd.DataFrame,
+) -> HistoricalOHLCV:
+    return HistoricalOHLCV(
+        symbol=history.symbol,
+        timeframe=history.timeframe,
+        candles=candles,
+        gaps=(),
+    )
 
 
 class DeterministicTechnicalBaselineTests(unittest.TestCase):
@@ -77,173 +176,263 @@ class DeterministicTechnicalBaselineTests(unittest.TestCase):
         self.addCleanup(self.socket_patch.stop)
         self.addCleanup(self.connection_patch.stop)
 
-    def test_exact_crossovers_emit_buy_then_sell_only_while_logically_long(self) -> None:
-        snapshots = list(replay_market_snapshots(_trend_history()))
-        decisions = generate_baseline_decisions(snapshots)
-        signals = [
-            (index, decision["signal"])
-            for index, decision in enumerate(decisions)
-            if decision["signal"] != "HOLD"
-        ]
+    def test_exact_crossovers_emit_buy_then_sell_while_inventory_is_open(self) -> None:
+        history = _history(_trend_prices())
+        result, report = _run(history)
+        decisions = _decision_events(result)
+        signals = [event["signal"] for event in decisions if event["signal"] != "HOLD"]
 
-        self.assertEqual([signal for _, signal in signals], ["BUY", "SELL"])
-        buy_index, _ = signals[0]
-        sell_index, _ = signals[1]
-        self.assertGreater(buy_index, 0)
-        self.assertGreater(sell_index, buy_index)
+        self.assertEqual(signals, ["BUY", "SELL"])
+        self.assertTrue(any(event["reason"] == "BUY_SIGNAL" for event in _fill_events(result)))
+        self.assertTrue(any(event["reason"] == "SELL_SIGNAL" for event in _fill_events(result)))
+        self.assertEqual(result["base_inventory"], {})
+        self.assertEqual(report["metrics"]["trade_count"], 1)
 
-        prior = snapshots[buy_index - 1]["indicators"]
-        current = snapshots[buy_index]["indicators"]
-        self.assertLessEqual(prior["EMA_20"], prior["EMA_50"])
-        self.assertGreater(current["EMA_20"], current["EMA_50"])
-        prior = snapshots[sell_index - 1]["indicators"]
-        current = snapshots[sell_index]["indicators"]
-        self.assertGreaterEqual(prior["EMA_20"], prior["EMA_50"])
-        self.assertLess(current["EMA_20"], current["EMA_50"])
-
-        risk = decisions[buy_index]["risk_levels"]
-        self.assertLess(
-            risk["stop_loss"],
-            risk["suggested_entry"],
-        )
-        self.assertLess(
-            risk["suggested_entry"],
-            risk["take_profit"],
-        )
-
-    def test_warmup_and_invalid_indicators_fail_closed_to_hold(self) -> None:
-        short_snapshots = list(replay_market_snapshots(_history([100.0] * 49)))
+    def test_invalid_values_and_warmup_hold(self) -> None:
+        history = _history([100.0] * 49)
+        result, _ = _run(history)
         self.assertTrue(
-            all(
-                item["signal"] == "HOLD"
-                for item in generate_baseline_decisions(short_snapshots)
-            )
+            all(event["signal"] == "HOLD" for event in _decision_events(result))
         )
 
-        snapshots = list(replay_market_snapshots(_trend_history()))
-        crossing_index = next(
-            index
-            for index in range(1, len(snapshots))
-            if snapshots[index - 1]["ready"]
-            and snapshots[index]["indicators"]["EMA_20"]
-            > snapshots[index]["indicators"]["EMA_50"]
-            and snapshots[index - 1]["indicators"]["EMA_20"]
-            <= snapshots[index - 1]["indicators"]["EMA_50"]
-        )
-        invalid = [dict(snapshot) for snapshot in snapshots[: crossing_index + 1]]
-        invalid[-1] = {
-            **invalid[-1],
-            "indicators": {**invalid[-1]["indicators"], "ATR_14": None},
-        }
-        decisions = generate_baseline_decisions(invalid)
-        self.assertEqual(decisions[-1]["signal"], "HOLD")
-
-    def test_timestamps_match_snapshots_and_output_is_deterministic(self) -> None:
-        snapshots = list(replay_market_snapshots(_trend_history()))
-
-        first = generate_baseline_decisions(snapshots)
-        second = generate_baseline_decisions(snapshots)
-
-        self.assertEqual(first, second)
-        self.assertEqual(
-            [decision["decision_timestamp"] for decision in first],
-            [snapshot["decision_timestamp"] for snapshot in snapshots],
-        )
-
-    def test_future_candles_cannot_change_prior_decisions(self) -> None:
-        history = _trend_history()
-        full_snapshots = list(replay_market_snapshots(history))
-        prefix_length = 65
-        prefix = HistoricalOHLCV(
-            symbol=history.symbol,
-            timeframe=history.timeframe,
-            candles=history.candles.iloc[:prefix_length].copy(),
-            gaps=(),
-        )
-        prefix_decisions = generate_baseline_decisions(
-            list(replay_market_snapshots(prefix))
-        )
-        full_decisions = generate_baseline_decisions(full_snapshots)
-
-        self.assertEqual(prefix_decisions, full_decisions[:prefix_length])
-
-        changed = history.candles.copy()
-        changed.loc[prefix_length:, "close"] = 75.0
-        changed.loc[prefix_length:, "open"] = 75.0
-        changed.loc[prefix_length:, "high"] = 76.0
-        changed.loc[prefix_length:, "low"] = 74.0
-        altered = HistoricalOHLCV(
-            symbol=history.symbol,
-            timeframe=history.timeframe,
-            candles=changed,
-            gaps=(),
-        )
-        altered_decisions = generate_baseline_decisions(
-            list(replay_market_snapshots(altered))
-        )
-        self.assertEqual(
-            full_decisions[:prefix_length],
-            altered_decisions[:prefix_length],
-        )
-
-    def test_generated_decisions_run_through_simulator_and_metrics(self) -> None:
-        history = _trend_history()
-        snapshots = list(replay_market_snapshots(history))
-        decisions = generate_baseline_decisions(snapshots)
-        provider = TimestampedDecisionProvider(
-            decisions,
+        provider = DeterministicTechnicalBaselineProvider(
             symbol=SYMBOL,
             timeframe=TIMEFRAME,
         )
-        result = SimulatedSpotBroker(
-            SpotSimulationConfig(
-                initial_capital=1_000.0,
-                quote_order_size=100.0,
-                taker_fee_rate=0.0,
-                spread_bps=0.0,
-                slippage_bps=0.0,
-                max_participation_fraction=1.0,
-            )
-        ).run(history, provider)
-        report = build_performance_report(result, history)
-        markdown = render_performance_report_markdown(
-            {
-                **report,
-                "metadata": {
-                    **report["metadata"],
-                    "runner": {
-                        "decision_provider": "deterministic_baseline",
-                        "input_files": {"candles": "synthetic.csv"},
-                        "decision_coverage": {
-                            "matched_records": len(decisions),
-                            "replay_timestamps": len(decisions),
-                            "missing_records": 0,
-                        },
-                        "baseline": BASELINE_METADATA,
-                    },
-                },
-                "warnings": [
-                    "Deterministic benchmark only; not the current LLM analyst."
-                ],
-            }
+        previous = {
+            "symbol": SYMBOL,
+            "timeframe": TIMEFRAME,
+            "decision_timestamp": "2025-01-01T00:00:00Z",
+            "ready": True,
+            "last_close_price": 100.0,
+            "indicators": {"EMA_20": 99.0, "EMA_50": 100.0, "ATR_14": 1.0},
+        }
+        current = {
+            **previous,
+            "decision_timestamp": "2025-01-01T01:00:00Z",
+            "indicators": {"EMA_20": 101.0, "EMA_50": 100.0, "ATR_14": None},
+        }
+        broker_state = {
+            "base_inventory": 0.0,
+            "protective_exit_pending": False,
+            "protective_exit_closed_this_bar": False,
+        }
+        provider.decision_for(previous, broker_state)
+        self.assertEqual(provider.decision_for(current, broker_state)["signal"], "HOLD")
+
+    def test_timestamp_alignment_and_deterministic_runs(self) -> None:
+        history = _history(_trend_prices())
+        first, _ = _run(history)
+        second, _ = _run(history)
+        snapshots = list(replay_market_snapshots(history))
+
+        self.assertEqual(first, second)
+        self.assertEqual(
+            [event["decision_timestamp"] for event in _decision_events(first)],
+            [snapshot["decision_timestamp"] for snapshot in snapshots],
         )
 
-        fill_events = [
+    def test_rejected_buy_does_not_create_phantom_position_or_later_sell(self) -> None:
+        history = _history(_trend_prices())
+        result, report = _run(
+            history,
+            _config(
+                initial_capital=100.0,
+                quote_order_size=100.0,
+                taker_fee_rate=0.01,
+            ),
+        )
+
+        rejected_buys = [
             event
-            for event in result["events"]
-            if event["event_type"] == "SIMULATED_FILL"
+            for event in _fill_events(result, reason="BUY_SIGNAL")
+            if event["status"] == "REJECTED"
         ]
-        self.assertTrue(
-            any(event["reason"] == "BUY_SIGNAL" for event in fill_events)
+        self.assertEqual(len(rejected_buys), 1)
+        self.assertIn("Insufficient USDT cash", rejected_buys[0]["detail"])
+        self.assertFalse(
+            any(event["signal"] == "SELL" for event in _decision_events(result))
         )
-        self.assertTrue(
-            any(event["reason"] == "SELL_SIGNAL" for event in fill_events)
+        self.assertEqual(result["base_inventory"], {})
+        self.assertEqual(report["metrics"]["trade_count"], 0)
+        self.assertEqual(report["metrics"]["open_trade_count"], 0)
+
+    def test_partial_buy_is_sold_using_actual_inventory(self) -> None:
+        prices = _trend_prices()
+        history = _history(prices)
+        buy_index, _, _ = _cross_indices(history)
+        volumes = [100_000.0] * len(prices)
+        volumes[buy_index] = 1.0
+        history = _history(prices, volumes=volumes)
+
+        result, report = _run(
+            history,
+            _config(max_participation_fraction=0.1),
         )
-        self.assertTrue(all(value >= 0 for value in result["base_inventory"].values()))
-        self.assertEqual(report["metadata"]["symbol"], SYMBOL)
-        self.assertIn("deterministic technical benchmark", markdown)
-        self.assertIn("not the current LLM analyst", markdown)
+        buys = _fill_events(result, reason="BUY_SIGNAL")
+        sells = _fill_events(result, reason="SELL_SIGNAL")
+
+        self.assertEqual(buys[0]["status"], "PARTIAL")
+        self.assertEqual(buys[0]["remainder_action"], "cancelled")
+        self.assertEqual(sells[-1]["status"], "FILLED")
+        self.assertEqual(result["base_inventory"], {})
         self.assertEqual(report["metrics"]["trade_count"], 1)
+
+    def test_protective_full_exit_prevents_stale_sell_and_same_bar_reentry(self) -> None:
+        history = _history(_trend_prices())
+        buy_index, _, _ = _cross_indices(history)
+        snapshots = list(replay_market_snapshots(history))
+        stop = (
+            snapshots[buy_index]["last_close_price"]
+            - 2 * snapshots[buy_index]["indicators"]["ATR_14"]
+        )
+        candles = history.candles.copy()
+        candles.loc[buy_index + 1, "low"] = min(
+            candles.loc[buy_index + 1, "low"],
+            stop - 1.0,
+        )
+        history = _with_candles(history, candles)
+
+        result, report = _run(history)
+        protective = _fill_events(result, reason="STOP_LOSS")
+        self.assertTrue(any(event["status"] == "FILLED" for event in protective))
+        self.assertFalse(
+            any(event["signal"] == "SELL" for event in _decision_events(result))
+        )
+        self.assertEqual(result["base_inventory"], {})
+        self.assertEqual(report["metrics"]["trade_count"], 1)
+
+    def test_partial_protective_exit_holds_until_broker_clears_pending_state(self) -> None:
+        prices = _trend_prices()
+        history = _history(prices)
+        buy_index, _, _ = _cross_indices(history)
+        snapshots = list(replay_market_snapshots(history))
+        next_open = history.candles.iloc[buy_index + 1]["open"]
+        requested_quantity = 100.0 / next_open
+        participation = 0.1
+        volumes = [100_000.0] * len(prices)
+        volumes[buy_index] = requested_quantity * 1.5 / participation
+        history = _history(prices, volumes=volumes)
+        stop = (
+            snapshots[buy_index]["last_close_price"]
+            - 2 * snapshots[buy_index]["indicators"]["ATR_14"]
+        )
+        candles = history.candles.copy()
+        candles.loc[buy_index + 1, "low"] = min(
+            candles.loc[buy_index + 1, "low"],
+            stop - 1.0,
+        )
+        history = _with_candles(history, candles)
+
+        result, _ = _run(
+            history,
+            _config(max_participation_fraction=participation),
+        )
+        protective = _fill_events(result, reason="STOP_LOSS")
+        decisions = _decision_events(result)
+
+        self.assertEqual(protective[0]["status"], "PARTIAL")
+        self.assertGreater(protective[0]["base_inventory_after"], 0.0)
+        self.assertEqual(decisions[buy_index + 1]["signal"], "HOLD")
+        self.assertEqual(protective[-1]["status"], "FILLED")
+        self.assertFalse(_fill_events(result, reason="SELL_SIGNAL"))
+        self.assertEqual(result["base_inventory"], {})
+
+    def _partial_sell_reversal_run(
+        self,
+    ) -> tuple[dict[str, object], int, int]:
+        prices = _reversal_prices()
+        history = _history(prices)
+        _, sell_cross, later_buy_cross = _cross_indices(history)
+        self.assertIsNotNone(later_buy_cross)
+        volumes = [100_000.0] * len(prices)
+        for index in range(sell_cross, later_buy_cross + 1):
+            volumes[index] = 0.1
+        history = _history(prices, volumes=volumes)
+        result, _ = _run(
+            history,
+            _config(max_participation_fraction=0.1),
+        )
+        return result, sell_cross, later_buy_cross
+
+    def test_partial_sell_retries_while_actual_inventory_remains(self) -> None:
+        result, sell_cross, later_up_cross = self._partial_sell_reversal_run()
+        sell_fills = _fill_events(result, reason="SELL_SIGNAL")
+        decisions = _decision_events(result)
+
+        self.assertGreater(len(sell_fills), 1)
+        self.assertEqual(sell_fills[0]["status"], "PARTIAL")
+        self.assertEqual(decisions[sell_cross]["signal"], "SELL")
+        self.assertEqual(decisions[later_up_cross]["signal"], "SELL")
+        self.assertTrue(
+            any(
+                point["decision_timestamp"]
+                == decisions[later_up_cross]["decision_timestamp"]
+                and point["base_inventory"].get(SYMBOL, 0.0) > 0.0
+                for point in result["equity_curve"]
+            )
+        )
+
+    def test_no_buy_is_emitted_while_residual_inventory_remains(self) -> None:
+        result, sell_cross, later_up_cross = self._partial_sell_reversal_run()
+        decisions = _decision_events(result)
+        self.assertGreater(later_up_cross, sell_cross)
+        self.assertEqual(decisions[later_up_cross]["signal"], "SELL")
+        self.assertFalse(
+            any(
+                event["signal"] == "BUY"
+                for event in decisions[sell_cross : later_up_cross + 1]
+            )
+        )
+
+    def test_future_candles_do_not_change_prior_online_decisions(self) -> None:
+        history = _history(_reversal_prices())
+        snapshots = list(replay_market_snapshots(history))
+        prefix_length = 70
+        prefix = _with_candles(
+            history,
+            history.candles.iloc[:prefix_length].copy(),
+        )
+        full_result, _ = _run(history)
+        prefix_result, _ = _run(prefix)
+        full_decisions = _decision_events(full_result)
+        prefix_decisions = _decision_events(prefix_result)
+
+        self.assertEqual(
+            prefix_decisions[:-1],
+            full_decisions[: prefix_length - 1],
+        )
+
+        altered_candles = history.candles.copy()
+        altered_candles.loc[prefix_length:, "open"] = 120.0
+        altered_candles.loc[prefix_length:, "close"] = 120.0
+        altered_candles.loc[prefix_length:, "high"] = 130.0
+        altered_candles.loc[prefix_length:, "low"] = 110.0
+        altered = _with_candles(history, altered_candles)
+        altered_result, _ = _run(altered)
+        altered_decisions = _decision_events(altered_result)
+        self.assertEqual(
+            full_decisions[: prefix_length - 1],
+            altered_decisions[: prefix_length - 1],
+        )
+
+    def test_online_baseline_report_labels_provider_and_rules(self) -> None:
+        result, report = _run(_history(_trend_prices()))
+        report["metadata"]["runner"] = {
+            "decision_provider": "deterministic_baseline",
+            "input_files": {"candles": "synthetic.csv"},
+            "decision_coverage": {
+                "generated_records": len(_decision_events(result)),
+                "matched_records": len(_decision_events(result)),
+                "replay_timestamps": len(_decision_events(result)),
+                "missing_records": 0,
+            },
+            "baseline": BASELINE_METADATA,
+        }
+        report["warnings"] = ["Not the current LLM analyst."]
+        markdown = render_performance_report_markdown(report)
+        self.assertIn("Decision provider: deterministic technical benchmark", markdown)
+        self.assertIn("inventory is positive", markdown)
 
 
 if __name__ == "__main__":

@@ -279,6 +279,7 @@ def render_performance_report_markdown(report: Mapping[str, Any]) -> str:
     if isinstance(runner, Mapping):
         inputs = runner.get("input_files", {})
         coverage = runner.get("decision_coverage", {})
+        diagnostics = runner.get("execution_diagnostics", {})
         baseline = runner.get("baseline")
         if runner.get("decision_provider") == "deterministic_baseline":
             if not isinstance(baseline, Mapping):
@@ -303,6 +304,8 @@ def render_performance_report_markdown(report: Mapping[str, Any]) -> str:
                     f"- Look-ahead policy: {baseline.get('lookahead_policy', 'unavailable')}",
                     f"- Fixed parameters: `{json.dumps(parameters, sort_keys=True)}`",
                     f"- Sell policy: {baseline.get('sell_policy', 'unavailable')}",
+                    "- Protective-exit policy: "
+                    f"{baseline.get('protective_exit_policy', 'unavailable')}",
                 ]
             )
         lines.extend(
@@ -317,11 +320,38 @@ def render_performance_report_markdown(report: Mapping[str, Any]) -> str:
                 f"{coverage.get('matched_records', 0)} matched / "
                 f"{coverage.get('replay_timestamps', 0)} replay timestamps; "
                 f"{coverage.get('missing_records', 0)} missing.",
-                "",
-                "### Warnings",
-                "",
             ]
         )
+        if isinstance(diagnostics, Mapping):
+            decision_events = diagnostics.get("decision_events", {})
+            order_events = diagnostics.get("simulated_orders", {})
+            ignored_decisions = diagnostics.get("ignored_decisions", {})
+            if all(
+                isinstance(value, Mapping)
+                for value in (decision_events, order_events, ignored_decisions)
+            ):
+                order_statuses = order_events.get("by_status", {})
+                ignored_outcomes = ignored_decisions.get("by_outcome", {})
+                lines.extend(
+                    [
+                        "",
+                        "### Decision and execution diagnostics",
+                        "",
+                        f"- Baseline decisions generated: {coverage.get('generated_records', 0)}",
+                        "- Provider decision events (not fills): "
+                        f"{decision_events.get('total', 0)}; by signal "
+                        f"`{json.dumps(decision_events.get('by_signal', {}), sort_keys=True)}`.",
+                        "- Simulated order events: "
+                        f"{order_events.get('total', 0)} total; "
+                        f"{order_statuses.get('FILLED', 0)} filled, "
+                        f"{order_statuses.get('PARTIAL', 0)} partial, "
+                        f"{order_statuses.get('REJECTED', 0)} rejected.",
+                        "- Ignored/no-execution decisions: "
+                        f"{ignored_decisions.get('total', 0)}; by outcome "
+                        f"`{json.dumps(ignored_outcomes, sort_keys=True)}`.",
+                    ]
+                )
+        lines.extend(["", "### Warnings", ""])
         for warning in report.get("warnings", []):
             lines.append(f"- {warning}")
 

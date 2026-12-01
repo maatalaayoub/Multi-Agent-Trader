@@ -1,7 +1,7 @@
-"""Deterministic technical benchmark decision provider for offline replay."""
+"""Online deterministic technical benchmark provider for offline simulation."""
 
 import math
-from collections.abc import Iterable, Mapping
+from collections.abc import Mapping
 from typing import Any
 
 
@@ -18,13 +18,16 @@ BASELINE_METADATA = {
         "take_profit_atr_multiple": 4.0,
     },
     "entry_rule": (
-        "When flat, BUY only when EMA_20 crosses from less-than-or-equal to "
-        "EMA_50 on the previous ready snapshot to greater than EMA_50 on the "
-        "current ready snapshot."
+        "When broker inventory is zero, BUY only when EMA_20 crosses from "
+        "less-than-or-equal to EMA_50 on the previous ready snapshot to "
+        "greater than EMA_50 on the current ready snapshot. A protective exit "
+        "that closed during the current bar defers entry evaluation until the "
+        "next decision timestamp."
     ),
     "exit_rule": (
-        "When logically long after a prior BUY signal, SELL only when EMA_20 "
-        "crosses from greater-than-or-equal to EMA_50 to less than EMA_50."
+        "When broker inventory is positive, SELL when EMA_20 crosses from "
+        "greater-than-or-equal to EMA_50 to less than EMA_50. If that SELL is "
+        "partial, repeat SELL at subsequent closes until inventory is zero."
     ),
     "risk_rule": (
         "BUY risk levels use the decision-close price as suggested_entry, "
@@ -40,9 +43,16 @@ BASELINE_METADATA = {
         "immediately preceding completed snapshot; later candles are never read."
     ),
     "sell_policy": (
-        "A SELL decision is emitted only after this provider has emitted BUY. "
-        "The simulated Spot broker remains authoritative and rejects sells "
-        "without inventory; it cannot create a short."
+        "Position state is read from the broker's current base inventory, not "
+        "from prior signals. A pending protective exit takes precedence and "
+        "causes HOLD until the simulator clears that state; this provider "
+        "never creates short inventory."
+    ),
+    "protective_exit_policy": (
+        "If a stop-loss or take-profit is pending, return HOLD and do not queue "
+        "a competing signal order. If a protective exit closes the position "
+        "during the current bar, defer any new BUY evaluation until the next "
+        "close decision."
     ),
 }
 
@@ -51,87 +61,93 @@ class BaselineInputError(ValueError):
     """Raised when a replay snapshot cannot be used by the baseline."""
 
 
-def generate_baseline_decisions(
-    snapshots: Iterable[Mapping[str, Any]],
-) -> list[dict[str, Any]]:
-    """Generate exact-close timestamped decisions for the fixed EMA benchmark."""
-    if isinstance(snapshots, (str, bytes, Mapping)):
-        raise BaselineInputError("snapshots must be an iterable of snapshot objects.")
-    try:
-        iterator = iter(snapshots)
-    except TypeError as error:
-        raise BaselineInputError(
-            "snapshots must be an iterable of snapshot objects."
-        ) from error
+class DeterministicTechnicalBaselineProvider:
+    """Make one baseline decision using the current snapshot and broker state."""
 
-    decisions: list[dict[str, Any]] = []
-    previous_values: tuple[float, float] | None = None
-    symbol: str | None = None
-    timeframe: str | None = None
-    logically_long = False
+    def __init__(self, *, symbol: str, timeframe: str) -> None:
+        if not isinstance(symbol, str) or not symbol.strip():
+            raise BaselineInputError("baseline symbol must be non-empty text.")
+        if not isinstance(timeframe, str) or not timeframe.strip():
+            raise BaselineInputError("baseline timeframe must be non-empty text.")
+        self.symbol = symbol
+        self.timeframe = timeframe
+        self._previous_values: tuple[float, float] | None = None
+        self._exit_requested = False
 
-    for index, snapshot in enumerate(iterator):
+    def decision_for(
+        self,
+        snapshot: Mapping[str, Any],
+        broker_state: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Return one decision; no future snapshots or emitted-position state."""
         if not isinstance(snapshot, Mapping):
-            raise BaselineInputError(f"snapshot {index} must be an object.")
-        current_symbol = snapshot.get("symbol")
-        current_timeframe = snapshot.get("timeframe")
+            raise BaselineInputError("Replay snapshot must be an object.")
+        if not isinstance(broker_state, Mapping):
+            raise BaselineInputError("Broker state must be a read-only mapping.")
+
+        symbol = snapshot.get("symbol")
+        timeframe = snapshot.get("timeframe")
         timestamp = snapshot.get("decision_timestamp")
-        if not isinstance(current_symbol, str) or not current_symbol.strip():
-            raise BaselineInputError(f"snapshot {index} has an invalid symbol.")
-        if not isinstance(current_timeframe, str) or not current_timeframe.strip():
-            raise BaselineInputError(f"snapshot {index} has an invalid timeframe.")
+        if symbol != self.symbol or timeframe != self.timeframe:
+            raise BaselineInputError(
+                "Replay snapshot identity does not match the baseline provider."
+            )
         if not isinstance(timestamp, str) or not timestamp:
-            raise BaselineInputError(
-                f"snapshot {index} has an invalid decision_timestamp."
-            )
-        if symbol is None:
-            symbol = current_symbol
-            timeframe = current_timeframe
-        elif current_symbol != symbol or current_timeframe != timeframe:
-            raise BaselineInputError(
-                "All baseline snapshots must use the same symbol and timeframe."
-            )
+            raise BaselineInputError("Snapshot decision_timestamp is invalid.")
+
+        inventory = _nonnegative_finite(broker_state.get("base_inventory"))
+        pending_exit = broker_state.get("protective_exit_pending")
+        protective_exit_closed = broker_state.get(
+            "protective_exit_closed_this_bar"
+        )
+        if inventory is None:
+            raise BaselineInputError("Broker base_inventory must be finite and non-negative.")
+        if not isinstance(pending_exit, bool) or not isinstance(
+            protective_exit_closed, bool
+        ):
+            raise BaselineInputError("Broker protective-exit state must be boolean.")
 
         current_values = _ready_values(snapshot)
+        cross_up = False
+        cross_down = False
+        if current_values is not None and self._previous_values is not None:
+            previous_fast, previous_slow = self._previous_values
+            fast, slow, _, _ = current_values
+            cross_up = previous_fast <= previous_slow and fast > slow
+            cross_down = previous_fast >= previous_slow and fast < slow
+
         signal = "HOLD"
         risk_levels = None
-        if current_values is not None and previous_values is not None:
-            previous_fast, previous_slow = previous_values
-            fast, slow, atr, close = current_values
-            if (
-                logically_long
-                and previous_fast >= previous_slow
-                and fast < slow
-            ):
+        if pending_exit:
+            signal = "HOLD"
+        elif inventory > 0.0:
+            if cross_down:
+                self._exit_requested = True
+            if self._exit_requested:
                 signal = "SELL"
-                logically_long = False
-            elif (
-                not logically_long
-                and previous_fast <= previous_slow
-                and fast > slow
-            ):
-                levels = _buy_risk_levels(close, atr)
-                if levels is not None:
+        else:
+            self._exit_requested = False
+            if not protective_exit_closed and cross_up and current_values is not None:
+                _, _, atr, close = current_values
+                risk_levels = _buy_risk_levels(close, atr)
+                if risk_levels is not None:
                     signal = "BUY"
-                    risk_levels = levels
-                    logically_long = True
 
         decision: dict[str, Any] = {
-            "symbol": current_symbol,
-            "timeframe": current_timeframe,
+            "symbol": self.symbol,
+            "timeframe": self.timeframe,
             "decision_timestamp": timestamp,
             "signal": signal,
         }
         if risk_levels is not None:
             decision["risk_levels"] = risk_levels
-        decisions.append(decision)
-        previous_values = (
+
+        self._previous_values = (
             (current_values[0], current_values[1])
             if current_values is not None
             else None
         )
-
-    return decisions
+        return decision
 
 
 def _ready_values(
@@ -161,6 +177,19 @@ def _positive_finite(value: Any) -> float | None:
     if not math.isfinite(number) or number <= 0:
         return None
     return number
+
+
+def _nonnegative_finite(value: Any) -> float | None:
+    number = _positive_finite(value)
+    if number is not None:
+        return number
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except (OverflowError, ValueError):
+        return None
+    return number if math.isfinite(number) and number == 0 else None
 
 
 def _buy_risk_levels(

@@ -148,6 +148,24 @@ class OfflineBacktestRunnerTests(unittest.TestCase):
             },
         )
         self.assertEqual(runner_metadata["decision_coverage"]["missing_records"], 0)
+        diagnostics = runner_metadata["execution_diagnostics"]
+        self.assertEqual(diagnostics["decision_events"]["total"], 3)
+        self.assertEqual(
+            diagnostics["decision_events"]["by_signal"],
+            {"BUY": 1, "SELL": 1, "HOLD": 1},
+        )
+        self.assertEqual(
+            diagnostics["simulated_orders"]["by_status"]["FILLED"],
+            2,
+        )
+        self.assertEqual(
+            diagnostics["simulated_orders"]["by_status"]["PARTIAL"],
+            0,
+        )
+        self.assertEqual(
+            diagnostics["simulated_orders"]["by_status"]["REJECTED"],
+            0,
+        )
         self.assertIn("does not test the current LLM strategy", report["warnings"][0])
         self.assertIn("do not establish future profitability", report["warnings"][1])
         markdown = markdown_path.read_text(encoding="utf-8")
@@ -215,6 +233,18 @@ class OfflineBacktestRunnerTests(unittest.TestCase):
         )
         self.assertEqual(runner_metadata["decision_coverage"]["supplied_records"], 0)
         self.assertIn("entry_rule", runner_metadata["baseline"])
+        self.assertEqual(
+            runner_metadata["execution_diagnostics"]["decision_events"]["total"],
+            3,
+        )
+        self.assertEqual(
+            runner_metadata["execution_diagnostics"]["simulated_orders"]["total"],
+            0,
+        )
+        self.assertIn(
+            "Decision and execution diagnostics",
+            output_path.with_suffix(".md").read_text(encoding="utf-8"),
+        )
         self.assertIn("not the current LLM analyst", report["warnings"][0])
         markdown = output_path.with_suffix(".md").read_text(encoding="utf-8")
         self.assertIn("Decision provider: deterministic technical benchmark", markdown)
@@ -241,7 +271,10 @@ class OfflineBacktestRunnerTests(unittest.TestCase):
             code, stdout, stderr = self._invoke(arguments)
 
         self.assertEqual(code, 0, stderr)
-        self.assertIn("3 generated deterministic-technical decisions", stdout)
+        self.assertIn(
+            "online deterministic-technical provider for 3 replay timestamps",
+            stdout,
+        )
         self.assertFalse((self.root / "report.json").exists())
 
     def test_missing_decisions_are_reported_as_fail_closed_holds(self) -> None:

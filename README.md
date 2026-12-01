@@ -332,18 +332,27 @@ generates fixed decisions locally and is mutually exclusive with
 
 The deterministic technical benchmark is deliberately simple and fixed in
 `backtest/baselines.py`; its parameters are recorded in both report formats
-and are not optimized. After warm-up, it BUYs only when `EMA_20` crosses above
-`EMA_50`, while its logical position is flat. It SELLs only when `EMA_20`
-crosses below `EMA_50` after a prior BUY signal. A BUY uses the current
-completed snapshot's close as `suggested_entry`, with `stop_loss` two
-`ATR_14` below and `take_profit` four `ATR_14` above; invalid/non-positive
-levels fail closed to HOLD. Warm-up, missing, or invalid required values also
-produce HOLD. Decisions use the current and immediately previous completed
-snapshots only; they do not inspect later candles. SELL is a close-only Spot
-signal: the simulator remains authoritative, rejects a SELL without inventory,
-and does not permit shorting. Protective exits or rejected fills can make the
-simulator's actual inventory differ from the benchmark's logical state; this
-is a limitation of the decision-provider interface.
+and are not optimized. It is evaluated online by the simulator at each
+completed candle close; it does not precompute decisions or inspect future
+candles. After warm-up, it BUYs only when `EMA_20` crosses above `EMA_50` and
+the broker reports zero base inventory. It SELLs when `EMA_20` crosses below
+`EMA_50` while the broker reports positive inventory. If a SELL only partially
+fills, the provider continues returning SELL at later closes while inventory
+remains, until a protective exit takes precedence or the broker becomes flat.
+A BUY uses the current completed snapshot's close as `suggested_entry`, with
+`stop_loss` two `ATR_14` below and `take_profit` four `ATR_14` above;
+invalid/non-positive levels fail closed to HOLD. Warm-up, missing, or invalid
+required values also produce HOLD.
+
+The simulator passes the provider a read-only state containing actual
+inventory and any pending protective exit, after processing that bar's
+fills/protection. While a protective exit is pending, the baseline returns
+HOLD and submits no competing signal. If a protective exit fully closes a
+position during a bar, the baseline defers entry evaluation until the next
+close decision. The simulator remains authoritative and does not permit
+shorting. Reports distinguish provider decision events from actual filled,
+partial, rejected, and ignored events; generated signals are not treated as
+fills.
 
 This is a deterministic offline benchmark, **not the current LLM analyst or
 strategy**, and not a profitability assessment or recommendation for

@@ -15,7 +15,7 @@ from .baselines import (
     BASELINE_ID,
     BASELINE_METADATA,
     BaselineInputError,
-    generate_baseline_decisions,
+    DeterministicTechnicalBaselineProvider,
 )
 from .data import HistoricalDataError, load_ohlcv_csv
 from .decisions import DecisionValidationError, TimestampedDecisionProvider
@@ -105,17 +105,22 @@ def main(argv: list[str] | None = None) -> int:
         snapshots = list(replay_market_snapshots(historical_data))
         baseline_mode = args.baseline == BASELINE_ID
         if baseline_mode:
-            decisions = generate_baseline_decisions(snapshots)
+            decisions = None
+            provider = DeterministicTechnicalBaselineProvider(
+                symbol=historical_data.symbol,
+                timeframe=historical_data.timeframe,
+            )
+            matched_timestamps = set()
         elif decision_path is not None:
             decisions = _load_decision_records(decision_path)
+            provider = TimestampedDecisionProvider(
+                decisions,
+                symbol=historical_data.symbol,
+                timeframe=historical_data.timeframe,
+            )
+            matched_timestamps = _validate_decision_timestamps(decisions, snapshots)
         else:
             raise RunnerInputError("Choose either --decisions or --baseline.")
-        provider = TimestampedDecisionProvider(
-            decisions,
-            symbol=historical_data.symbol,
-            timeframe=historical_data.timeframe,
-        )
-        matched_timestamps = _validate_decision_timestamps(decisions, snapshots)
         config = SpotSimulationConfig(
             initial_capital=args.initial_capital,
             quote_order_size=args.quote_order_size,
@@ -141,7 +146,7 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.validate_only:
             decision_description = (
-                f"{len(decisions)} generated {BASELINE_ID} decisions"
+                f"online {BASELINE_ID} provider for {len(snapshots)} replay timestamps"
                 if baseline_mode
                 else f"{len(decisions)} supplied decisions"
             )
@@ -149,7 +154,8 @@ def main(argv: list[str] | None = None) -> int:
                 "Validation OK: "
                 f"{len(historical_data.candles)} candles, "
                 f"{decision_description}, "
-                f"{len(snapshots) - len(matched_timestamps)} missing decisions "
+                f"{0 if baseline_mode else len(snapshots) - len(matched_timestamps)} "
+                "missing decisions "
                 "(missing decisions use HOLD)."
             )
             return 0
@@ -162,7 +168,16 @@ def main(argv: list[str] | None = None) -> int:
             provider,
         )
         report = build_performance_report(simulation_result, historical_data)
-        missing_count = len(snapshots) - len(matched_timestamps)
+        execution_diagnostics = _execution_diagnostics(
+            simulation_result["events"]
+        )
+        decision_event_count = execution_diagnostics["decision_events"]["total"]
+        supplied_decision_count = len(decisions) if decisions is not None else 0
+        missing_count = (
+            0
+            if baseline_mode
+            else len(snapshots) - len(matched_timestamps)
+        )
         report["metadata"]["runner"] = {
             "input_files": {
                 "candles": candle_path.name,
@@ -182,11 +197,18 @@ def main(argv: list[str] | None = None) -> int:
             ),
             "decision_coverage": {
                 "replay_timestamps": len(snapshots),
-                "supplied_records": 0 if baseline_mode else len(decisions),
-                "generated_records": len(decisions) if baseline_mode else 0,
-                "matched_records": len(matched_timestamps),
+                "supplied_records": supplied_decision_count,
+                "generated_records": (
+                    decision_event_count if baseline_mode else 0
+                ),
+                "matched_records": (
+                    decision_event_count
+                    if baseline_mode
+                    else len(matched_timestamps)
+                ),
                 "missing_records": missing_count,
             },
+            "execution_diagnostics": execution_diagnostics,
         }
         if baseline_mode:
             report["metadata"]["runner"]["baseline"] = BASELINE_METADATA
@@ -198,6 +220,7 @@ def main(argv: list[str] | None = None) -> int:
                 else "This run evaluates only the supplied local decisions; it does not test the current LLM strategy."
             ),
             "Approximate historical OHLCV results do not establish future profitability.",
+            "Decision events are not fills; diagnostics report simulated order outcomes separately.",
         ]
         if missing_count:
             report["warnings"].append(
@@ -232,6 +255,61 @@ def main(argv: list[str] | None = None) -> int:
     ) as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
+
+
+def _execution_diagnostics(events: list[Mapping[str, Any]]) -> dict[str, Any]:
+    decisions = [
+        event for event in events if event.get("event_type") == "DECISION"
+    ]
+    orders = [
+        event for event in events if event.get("event_type") == "SIMULATED_FILL"
+    ]
+    decision_signals = {
+        signal: sum(event.get("signal") == signal for event in decisions)
+        for signal in ("BUY", "SELL", "HOLD")
+    }
+    decision_outcomes: dict[str, int] = {}
+    for event in decisions:
+        outcome = event.get("outcome")
+        if isinstance(outcome, str):
+            decision_outcomes[outcome] = decision_outcomes.get(outcome, 0) + 1
+
+    order_statuses = {
+        status: sum(event.get("status") == status for event in orders)
+        for status in ("FILLED", "PARTIAL", "REJECTED")
+    }
+    orders_by_reason: dict[str, dict[str, int]] = {}
+    for event in orders:
+        reason = event.get("reason")
+        status = event.get("status")
+        if isinstance(reason, str) and isinstance(status, str):
+            reason_statuses = orders_by_reason.setdefault(reason, {})
+            reason_statuses[status] = reason_statuses.get(status, 0) + 1
+
+    ignored_outcomes = {
+        outcome: decision_outcomes.get(outcome, 0)
+        for outcome in (
+            "IGNORED_OPEN_POSITION",
+            "IGNORED_EXIT_PENDING",
+            "NO_NEXT_CANDLE",
+        )
+    }
+    return {
+        "decision_events": {
+            "total": len(decisions),
+            "by_signal": decision_signals,
+            "by_outcome": decision_outcomes,
+        },
+        "simulated_orders": {
+            "total": len(orders),
+            "by_status": order_statuses,
+            "by_reason": orders_by_reason,
+        },
+        "ignored_decisions": {
+            "total": sum(ignored_outcomes.values()),
+            "by_outcome": ignored_outcomes,
+        },
+    }
 
 
 def _local_file(value: str, label: str) -> Path:

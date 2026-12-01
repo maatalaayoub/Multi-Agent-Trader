@@ -3,8 +3,10 @@
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Any
 
+from .baselines import DeterministicTechnicalBaselineProvider
 from .data import HistoricalOHLCV
 from .decisions import TimestampedDecisionProvider
 from .replay import ReplayInputError, replay_market_snapshots
@@ -132,7 +134,10 @@ class SimulatedSpotBroker:
     def run(
         self,
         historical_data: HistoricalOHLCV,
-        decision_provider: TimestampedDecisionProvider,
+        decision_provider: (
+            TimestampedDecisionProvider
+            | DeterministicTechnicalBaselineProvider
+        ),
     ) -> dict[str, Any]:
         """Replay decisions at candle closes and execute them no earlier than
         the following candle open.
@@ -146,9 +151,13 @@ class SimulatedSpotBroker:
             raise SimulationInputError(
                 "historical_data must be a validated HistoricalOHLCV object."
             )
-        if type(decision_provider) is not TimestampedDecisionProvider:
+        if type(decision_provider) not in {
+            TimestampedDecisionProvider,
+            DeterministicTechnicalBaselineProvider,
+        }:
             raise SimulationInputError(
-                "decision_provider must be a local TimestampedDecisionProvider."
+                "decision_provider must be a local TimestampedDecisionProvider "
+                "or DeterministicTechnicalBaselineProvider."
             )
         if decision_provider.symbol != historical_data.symbol:
             raise SimulationInputError(
@@ -175,6 +184,7 @@ class SimulatedSpotBroker:
         self._has_run = True
         pending_order: dict[str, Any] | None = None
         for index, (snapshot, (_, row)) in enumerate(zip(snapshots, rows)):
+            event_start = len(self._events)
             bar = {
                 "open_timestamp": snapshot["candle_open_timestamp"],
                 "open": float(row["open"]),
@@ -249,8 +259,45 @@ class SimulatedSpotBroker:
                 snapshot["decision_timestamp"],
             )
 
+            position = self._positions.get(historical_data.symbol)
+            protective_exit_closed_this_bar = any(
+                event.get("event_type") == "SIMULATED_FILL"
+                and event.get("reason") in {"STOP_LOSS", "TAKE_PROFIT"}
+                and event.get("bar_open_timestamp") == bar["open_timestamp"]
+                and event.get("filled_quantity", 0.0) > 0.0
+                and event.get("base_inventory_after") == 0.0
+                for event in self._events[event_start:]
+            )
+            if type(decision_provider) is DeterministicTechnicalBaselineProvider:
+                broker_state = MappingProxyType(
+                    {
+                        "symbol": historical_data.symbol,
+                        "base_inventory": self._inventory.get(
+                            historical_data.symbol, 0.0
+                        ),
+                        "protective_exit_pending": (
+                            position is not None
+                            and position.pending_exit_reason is not None
+                        ),
+                        "protective_exit_reason": (
+                            position.pending_exit_reason
+                            if position is not None
+                            else None
+                        ),
+                        "protective_exit_closed_this_bar": (
+                            protective_exit_closed_this_bar
+                        ),
+                    }
+                )
+                raw_decision = decision_provider.decision_for(
+                    snapshot,
+                    broker_state,
+                )
+            else:
+                raw_decision = decision_provider.decision_for(snapshot)
             decision = _validate_provider_decision(
-                decision_provider.decision_for(snapshot), snapshot
+                raw_decision,
+                snapshot,
             )
             signal = decision["signal"]
             outcome = "HOLD"
