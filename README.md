@@ -173,6 +173,48 @@ return HOLD; malformed or mismatched records raise a validation error. This
 provider uses only supplied local records: it never calls the LLM or network
 and does not implement a strategy, order simulation, or portfolio accounting.
 
+## Offline simulated Spot broker
+
+`backtest.simulator.SimulatedSpotBroker` runs a deterministic cash-only
+simulation over one validated local symbol series and a `DecisionProvider`.
+Create a `SpotSimulationConfig` with explicit `initial_capital` and
+`quote_order_size`; no account state is read from the exchange. This module is
+isolated from production execution and has no network or live-order path.
+
+The simulator processes each provider result at that replay snapshot's exact
+UTC close timestamp. A BUY or SELL decision is queued and can fill no earlier
+than the next candle open; a signal on the final candle remains unexecuted
+because there is no following open. BUY spends the configured quote notional
+and SELL attempts to liquidate all existing base inventory. Shorting, leverage,
+and adding to an already-open position are not supported. SELL risk levels are
+validated but explicitly marked as ignored because SELL only closes Spot
+inventory; BUY stop-loss and take-profit levels protect the opened long.
+
+Default cost assumptions are a 0.1% taker fee on each fill, 10 bps full spread
+(half applied adversely on each side), and 5 bps adverse slippage per fill.
+The default maximum participation is 10% of each candle's reported base
+volume, shared across fills in that candle. If a signal order exceeds this
+cap, the available portion fills and the remainder is canceled. A partially
+filled protective exit remains pending for later candles. A BUY that cannot
+cover the actual fill plus its fee is rejected rather than resized. Fees are
+deducted from quote cash; realized P&L includes allocated entry costs and exit
+fees, unrealized P&L is marked against the remaining position cost basis, and
+equity is quote cash plus the final candle-close value of base inventory.
+
+Stops and targets are evaluated only after entry, against subsequent candle
+opens and ranges. If a candle touches both stop and target, the stop is applied.
+A stop gap fills from the worse opening price; a target gap is conservatively
+filled at the target, with no assumed price improvement. When an intrabar
+trigger is known only from OHLC, its exact intrabar time and price path are
+unknown; the simulator labels it as an intrabar-range fill and does not infer a
+path. Volume limits also apply to protective exits.
+
+These are explicit simulation assumptions, not exchange fill guarantees. The
+simulator does not reproduce an order book, changing liquidity, latency,
+precision rules, or all real market mechanics. Its decisions must be supplied
+locally; it does not call or represent the current LLM analyst and does not
+select or tune a strategy. This is not a profitability assessment.
+
 ## Tests
 
 Run the complete offline unit-test suite with:
