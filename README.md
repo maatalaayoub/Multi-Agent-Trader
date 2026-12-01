@@ -73,6 +73,13 @@ python -m pip install -r requirements.txt
 Open <http://127.0.0.1:8000>. The dashboard binds to `127.0.0.1` by default.
 **It has no authentication. Do not bind it to `0.0.0.0`, expose it to a
 network, or put it behind a public proxy.**
+The dashboard also rejects an ASGI HTTP server scope whose bind host is
+non-loopback, and direct `python dashboard_app.py` startup fails before uvicorn
+starts for a non-loopback host. A confirmed manual Testnet execution requires
+both a request ID and the server-issued ID for the current approved analysis.
+Each analysis run and request ID can be consumed only once in the dashboard
+process; replays or stale analysis IDs are rejected with a conflict. These IDs
+are duplicate protection, not authentication.
 
 Use **Run Analysis & Risk Check** for the market → analyst → risk pipeline, or
 **Dry Run Order** to validate sizing without submitting an order. Dashboard

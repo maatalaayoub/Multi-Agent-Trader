@@ -4,10 +4,12 @@ The dashboard API has no authentication. Keep it bound to localhost and never
 expose it to a network.
 """
 
+import ipaddress
 import math
 import subprocess
 import sys
 import threading
+import uuid
 from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
@@ -15,7 +17,7 @@ from typing import Any
 
 import ccxt
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel
 
 import autopilot as autopilot_service
@@ -51,6 +53,61 @@ AUTOPILOT_WORKER_LOG_PATH = PROJECT_ROOT / "logs" / "autopilot_worker.log"
 AUTOPILOT_PROCESS_LOCK = threading.Lock()
 AUTOPILOT_PROCESS: subprocess.Popen | None = None
 AUTOPILOT_LOG_HANDLE = None
+EXECUTION_IDEMPOTENCY_LOCK = threading.Lock()
+CONSUMED_EXECUTION_REQUEST_IDS: set[str] = set()
+CONSUMED_ANALYSIS_RUN_IDS: set[str] = set()
+
+
+def _is_loopback_host(host: str | None) -> bool:
+    """Return True only for a loopback DNS name or numeric loopback address."""
+    if not isinstance(host, str):
+        return False
+    normalized = host.strip().lower()
+    if normalized.startswith("[") and normalized.endswith("]"):
+        normalized = normalized[1:-1]
+    if normalized in {"localhost", "localhost.localdomain"}:
+        return True
+    try:
+        return ipaddress.ip_address(normalized).is_loopback
+    except ValueError:
+        return False
+
+
+def _validate_dashboard_startup_host(host: str) -> None:
+    """Fail before direct uvicorn startup if the bind host is not loopback."""
+    if not _is_loopback_host(host):
+        raise RuntimeError(
+            "Dashboard startup refused: host must be loopback "
+            "(127.0.0.1/localhost/::1), never 0.0.0.0 or an external interface."
+        )
+
+
+class LoopbackOnlyMiddleware:
+    """Reject HTTP scopes served by a non-loopback ASGI bind address."""
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") == "http":
+            server = scope.get("server")
+            if isinstance(server, (tuple, list)) and server:
+                bind_host = str(server[0])
+                if (
+                    bind_host
+                    and bind_host not in {"testclient", "testserver"}
+                    and not _is_loopback_host(bind_host)
+                ):
+                    await JSONResponse(
+                        status_code=403,
+                        content={
+                            "detail": (
+                                "Dashboard serving refused: bind host must be loopback."
+                            )
+                        },
+                    )(scope, receive, send)
+                    return
+        await self.app(scope, receive, send)
 
 app = FastAPI(
     title="Multi-Agent Demo Trading Dashboard",
@@ -58,6 +115,7 @@ app = FastAPI(
     redoc_url=None,
     openapi_url=None,
 )
+app.add_middleware(LoopbackOnlyMiddleware)
 
 
 class AnalysisRequest(BaseModel):
@@ -68,6 +126,8 @@ class AnalysisRequest(BaseModel):
 class ExecutionRequest(BaseModel):
     dry_run: bool = True
     confirm: bool = False
+    request_id: str | None = None
+    analysis_run_id: str | None = None
 
 
 class AutopilotStartRequest(BaseModel):
@@ -327,6 +387,7 @@ def run_analysis(request: AnalysisRequest) -> dict[str, Any]:
     technical_analysis = analyze_market(snapshot)
     risk_decision = evaluate_risk(technical_analysis, market_snapshot=snapshot)
     latest = {
+        "analysis_run_id": uuid.uuid4().hex,
         "market_snapshot": snapshot,
         "technical_analysis": technical_analysis,
         "risk_decision": risk_decision,
@@ -349,16 +410,107 @@ def dry_run_order() -> dict[str, Any]:
 
 @app.post("/api/execute")
 def execute_order(request: ExecutionRequest) -> dict[str, Any]:
-    return _run_execution(dry_run=request.dry_run, confirm=request.confirm)
+    if request.dry_run:
+        return _run_execution(dry_run=True, confirm=False)
+
+    request_id = request.request_id.strip() if isinstance(request.request_id, str) else ""
+    if len(request_id) < 8 or len(request_id) > 128 or any(
+        character not in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+        "0123456789._:-"
+        for character in request_id
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "A valid request_id of 8 to 128 letters, digits, ., _, -, or : "
+                "is required for Testnet execution."
+            ),
+        )
+    analysis_run_id = (
+        request.analysis_run_id.strip()
+        if isinstance(request.analysis_run_id, str)
+        else ""
+    )
+    if (
+        len(analysis_run_id) != 32
+        or any(character not in "0123456789abcdef" for character in analysis_run_id)
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="A valid server-issued analysis_run_id is required.",
+        )
+    if not request.confirm:
+        raise HTTPException(
+            status_code=400, detail="Explicit order confirmation is required."
+        )
+    if not USE_TESTNET:
+        raise HTTPException(
+            status_code=403, detail="Execution is restricted to Binance Testnet."
+        )
+    if not ALLOW_TESTNET_EXECUTION:
+        raise HTTPException(
+            status_code=403,
+            detail="Testnet execution is disabled in configuration.",
+        )
+
+    with STATE_LOCK:
+        latest = LATEST_RUN
+    if latest is None:
+        raise HTTPException(
+            status_code=409, detail="Run analysis before requesting an order."
+        )
+    if latest.get("analysis_run_id") != analysis_run_id:
+        raise HTTPException(
+            status_code=409,
+            detail="The analysis run is stale or does not match the latest approval.",
+        )
+    risk_decision = latest.get("risk_decision")
+    if (
+        not isinstance(risk_decision, Mapping)
+        or risk_decision.get("approved") is not True
+        or risk_decision.get("decision") != "APPROVED"
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="The current analysis run does not contain an approved decision.",
+        )
+
+    with EXECUTION_IDEMPOTENCY_LOCK:
+        if request_id in CONSUMED_EXECUTION_REQUEST_IDS:
+            raise HTTPException(
+                status_code=409,
+                detail="This execution request ID has already been consumed.",
+            )
+        if analysis_run_id in CONSUMED_ANALYSIS_RUN_IDS:
+            raise HTTPException(
+                status_code=409,
+                detail="This analysis run has already been used for an execution request.",
+            )
+        CONSUMED_EXECUTION_REQUEST_IDS.add(request_id)
+        CONSUMED_ANALYSIS_RUN_IDS.add(analysis_run_id)
+
+    return _run_execution(
+        dry_run=False,
+        confirm=request.confirm,
+        latest_run=latest,
+    )
 
 
-def _run_execution(dry_run: bool, confirm: bool) -> dict[str, Any]:
+def _run_execution(
+    dry_run: bool,
+    confirm: bool,
+    *,
+    latest_run: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     if execute_demo_order is None:
         raise HTTPException(
             status_code=503, detail="The execution agent is unavailable."
         )
-    with STATE_LOCK:
-        latest = LATEST_RUN
+    if latest_run is None:
+        with STATE_LOCK:
+            latest = LATEST_RUN
+    else:
+        latest = latest_run
     if latest is None:
         raise HTTPException(
             status_code=409, detail="Run analysis before requesting an order."
@@ -1093,7 +1245,15 @@ async function executeFromControl() {
   setStatus(dry ? "Running a no-order validation…" : "Submitting the explicitly confirmed Testnet order…");
   setButtonLoading($("executeButton"), true);
   try {
-    const result = await request("/api/execute",{dry_run:dry,confirm:!dry && confirm});
+    const requestId = !dry
+      ? (crypto.randomUUID ? crypto.randomUUID() : `manual-${Date.now()}-${Math.random().toString(16).slice(2)}`)
+      : null;
+    const result = await request("/api/execute",{
+      dry_run:dry,
+      confirm:!dry && confirm,
+      request_id:requestId,
+      analysis_run_id:dry ? null : latest?.analysis_run_id
+    });
     await refreshState();
     await refreshAutopilot();
     if (result.status === "EXECUTED") await refreshBalances();
@@ -1190,4 +1350,5 @@ refreshAutopilot().catch(() => {});
 if __name__ == "__main__":
     import uvicorn
 
+    _validate_dashboard_startup_host(DASHBOARD_HOST)
     uvicorn.run(app, host=DASHBOARD_HOST, port=8000)
