@@ -227,6 +227,50 @@ precision rules, or all real market mechanics. Its decisions must be supplied
 locally; it does not call or represent the current LLM analyst and does not
 select or tune a strategy. This is not a profitability assessment.
 
+## Offline performance reports
+
+`backtest.metrics.build_performance_report(simulation_result, historical_data)`
+consumes the simulator output and the same local `HistoricalOHLCV` series.
+It validates that close marks, timestamps, fees, and data period align. The
+report includes the data range, symbol/timeframe, capital, simulator cost
+assumptions, ending inventory, net return, gross return before fees, drawdown,
+annualized volatility, turnover, exposure, completed-trade statistics, and
+fee totals. It does not change or rerun the simulation.
+
+Returns use the initial capital followed by each candle-close equity sample.
+Volatility is the sample standard deviation of simple per-candle returns,
+annualized using 365.2425 days per year for a continuous 24/7 market. Sharpe
+uses a zero risk-free rate; Sortino uses a zero per-period target and downside
+deviation across all periods. Both ratios and annualized volatility are
+unavailable when there are fewer than two return observations; zero
+volatility/downside deviation also makes the corresponding ratio unavailable.
+Reasons are included rather than substituting misleading values.
+
+Gross return before fees adds paid fees back to ending equity; modeled spread
+and slippage remain included. Turnover is filled buy plus sell quote notional
+divided by starting capital. Exposure is close-marked base inventory divided
+by close-marked equity. Trade count and win/loss statistics include only
+completed long round trips reconstructed from simulator fill events; remaining
+open positions are excluded from those statistics. Average loss is negative.
+Profit factor is unavailable when there are no losing completed trades.
+
+Two explicitly labeled baselines use the same local range and cost
+assumptions. The no-trade baseline holds starting cash. The buy-and-hold Spot
+baseline uses all starting cash net of its entry fee at the first candle open,
+applies the same spread/slippage and first-candle participation cap, and marks
+remaining inventory at the final close. It is a reference baseline, not a
+strategy result. Neither baseline forcibly liquidates inventory at the end.
+Reports can be rendered with
+`backtest.metrics.render_performance_report_markdown()` or written to
+caller-selected local paths with
+`backtest.metrics.write_performance_report()`; no generation timestamp is
+added, so identical inputs produce identical output.
+
+These are deterministic summaries of approximate OHLCV fills, not exchange
+execution guarantees. OHLCV cannot reveal intrabar price paths or order-book
+liquidity. Metrics and baselines do not establish future profitability or
+real-money suitability.
+
 ## Tests
 
 Run the complete offline unit-test suite with:

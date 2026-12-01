@@ -1,0 +1,391 @@
+"""Offline tests for deterministic simulator metrics and baselines."""
+
+import json
+import math
+import socket
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest.mock import patch
+
+import pandas as pd
+
+from unit_test_support import isolate_test_environment
+
+isolate_test_environment()
+
+from backtest.data import HistoricalOHLCV
+from backtest.metrics import (
+    MetricsInputError,
+    build_performance_report,
+    render_performance_report_markdown,
+    write_performance_report,
+)
+
+
+SYMBOL = "BTC/USDT"
+TIMEFRAME = "1h"
+START = datetime(2025, 1, 1, tzinfo=timezone.utc)
+
+
+def _history(count: int = 6) -> HistoricalOHLCV:
+    bar_values = [
+        (100.0, 100.0, 100.0),
+        (100.0, 120.0, 100.0),
+        (110.0, 90.0, 90.0),
+        (100.0, 100.0, 100.0),
+        (100.0, 100.0, 100.0),
+        (90.0, 90.0, 90.0),
+    ][:count]
+    rows = []
+    for index, (open_price, close_price, low) in enumerate(bar_values):
+        high = max(open_price, close_price, low)
+        rows.append(
+            {
+                "symbol": SYMBOL,
+                "timeframe": TIMEFRAME,
+                "timestamp": START + timedelta(hours=index),
+                "open": open_price,
+                "high": high,
+                "low": low,
+                "close": close_price,
+                "volume": 100.0,
+            }
+        )
+    candles = pd.DataFrame(rows)
+    candles["timestamp"] = pd.to_datetime(candles["timestamp"], utc=True)
+    return HistoricalOHLCV(
+        symbol=SYMBOL,
+        timeframe=TIMEFRAME,
+        candles=candles,
+        gaps=(),
+    )
+
+
+def _point(
+    hour: int,
+    *,
+    mark: float,
+    cash: float,
+    inventory: float,
+    equity: float,
+    fees: float,
+    realized: float,
+    unrealized: float,
+) -> dict[str, object]:
+    return {
+        "decision_timestamp": (START + timedelta(hours=hour)).isoformat().replace(
+            "+00:00", "Z"
+        ),
+        "mark_price": mark,
+        "quote_cash": cash,
+        "base_inventory": {SYMBOL: inventory} if inventory > 0 else {},
+        "fees_paid": fees,
+        "realized_pnl": realized,
+        "unrealized_pnl": unrealized,
+        "marked_equity": equity,
+    }
+
+
+def _fill(
+    reason: str,
+    *,
+    hour: int,
+    quantity: float,
+    gross: float,
+    fee: float,
+    inventory_after: float,
+) -> dict[str, object]:
+    return {
+        "event_type": "SIMULATED_FILL",
+        "reason": reason,
+        "status": "FILLED" if inventory_after == 0 else "PARTIAL",
+        "symbol": SYMBOL,
+        "decision_timestamp": (START + timedelta(hours=hour)).isoformat().replace(
+            "+00:00", "Z"
+        ),
+        "bar_open_timestamp": (START + timedelta(hours=hour)).isoformat().replace(
+            "+00:00", "Z"
+        ),
+        "filled_quantity": quantity,
+        "gross_quote": gross,
+        "fee_quote": fee,
+        "base_inventory_after": inventory_after,
+    }
+
+
+def _simulator_result(history: HistoricalOHLCV | None = None) -> dict[str, object]:
+    count = len(history.candles) if history is not None else 6
+    curve = [
+        _point(
+            1,
+            mark=100,
+            cash=1_000,
+            inventory=0,
+            equity=1_000,
+            fees=0,
+            realized=0,
+            unrealized=0,
+        ),
+        _point(
+            2,
+            mark=120,
+            cash=495,
+            inventory=5,
+            equity=1_095,
+            fees=5,
+            realized=0,
+            unrealized=95,
+        ),
+        _point(
+            3,
+            mark=90,
+            cash=712.8,
+            inventory=3,
+            equity=982.8,
+            fees=7.2,
+            realized=15.8,
+            unrealized=-33,
+        ),
+        _point(
+            4,
+            mark=100,
+            cash=1_009.8,
+            inventory=0,
+            equity=1_009.8,
+            fees=10.2,
+            realized=9.8,
+            unrealized=0,
+        ),
+        _point(
+            5,
+            mark=100,
+            cash=807.8,
+            inventory=2,
+            equity=1_007.8,
+            fees=12.2,
+            realized=9.8,
+            unrealized=-2,
+        ),
+        _point(
+            6,
+            mark=90,
+            cash=986,
+            inventory=0,
+            equity=986,
+            fees=14,
+            realized=-14,
+            unrealized=0,
+        ),
+    ][:count]
+    final = curve[-1]
+    events = [
+        _fill(
+            "BUY_SIGNAL",
+            hour=1,
+            quantity=5,
+            gross=500,
+            fee=5,
+            inventory_after=5,
+        ),
+        _fill(
+            "SELL_SIGNAL",
+            hour=2,
+            quantity=2,
+            gross=220,
+            fee=2.2,
+            inventory_after=3,
+        ),
+        _fill(
+            "SELL_SIGNAL",
+            hour=3,
+            quantity=3,
+            gross=300,
+            fee=3,
+            inventory_after=0,
+        ),
+        _fill(
+            "BUY_SIGNAL",
+            hour=4,
+            quantity=2,
+            gross=200,
+            fee=2,
+            inventory_after=2,
+        ),
+        _fill(
+            "SELL_SIGNAL",
+            hour=5,
+            quantity=2,
+            gross=180,
+            fee=1.8,
+            inventory_after=0,
+        ),
+    ]
+    return {
+        "symbol": SYMBOL,
+        "timeframe": TIMEFRAME,
+        "base_currency": "BTC",
+        "quote_currency": "USDT",
+        "initial_capital": 1_000.0,
+        "final_mark_price": final["mark_price"],
+        "assumptions": {
+            "quote_order_size": 100.0,
+            "taker_fee_rate": 0.01,
+            "spread_bps": 0.0,
+            "slippage_bps": 0.0,
+            "max_participation_fraction": 0.1,
+        },
+        "quote_cash": final["quote_cash"],
+        "base_inventory": final["base_inventory"],
+        "open_positions": {},
+        "fees_paid": 14.0 if count == 6 else 0.0,
+        "realized_pnl": -14.0 if count == 6 else 0.0,
+        "unrealized_pnl": final["unrealized_pnl"],
+        "marked_equity": final["marked_equity"],
+        "total_pnl": final["marked_equity"] - 1_000.0,
+        "equity_curve": curve,
+        "events": events if count == 6 else [],
+    }
+
+
+class PerformanceMetricsTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.socket_patch = patch(
+            "socket.socket",
+            side_effect=AssertionError("Network access is forbidden in these tests."),
+        )
+        self.connection_patch = patch(
+            "socket.create_connection",
+            side_effect=AssertionError("Network access is forbidden in these tests."),
+        )
+        self.socket_patch.start()
+        self.connection_patch.start()
+        self.addCleanup(self.socket_patch.stop)
+        self.addCleanup(self.connection_patch.stop)
+
+    def test_returns_drawdown_turnover_fees_and_trade_statistics(self) -> None:
+        report = build_performance_report(_simulator_result(), _history())
+        metrics = report["metrics"]
+
+        self.assertAlmostEqual(metrics["initial_equity_quote"], 1_000.0)
+        self.assertAlmostEqual(metrics["final_equity_quote"], 986.0)
+        self.assertAlmostEqual(metrics["net_return_pct"], -1.4)
+        self.assertAlmostEqual(metrics["gross_return_before_fees_pct"], 0.0)
+        self.assertAlmostEqual(metrics["max_drawdown_pct"], (982.8 / 1_095 - 1) * 100)
+        self.assertEqual(metrics["max_drawdown_peak_timestamp"], "2025-01-01T02:00:00Z")
+        self.assertEqual(metrics["max_drawdown_trough_timestamp"], "2025-01-01T03:00:00Z")
+        self.assertIsNone(metrics["max_drawdown_recovery_timestamp"])
+        self.assertFalse(metrics["max_drawdown_recovered"])
+        self.assertEqual(metrics["max_drawdown_duration_periods"], 4)
+        self.assertAlmostEqual(metrics["turnover_quote"], 1_400.0)
+        self.assertAlmostEqual(metrics["turnover_ratio"], 1.4)
+        self.assertAlmostEqual(metrics["total_fees_quote"], 14.0)
+        self.assertEqual(metrics["trade_count"], 2)
+        self.assertAlmostEqual(metrics["win_rate_pct"], 50.0)
+        self.assertAlmostEqual(metrics["average_win_quote"], 9.8)
+        self.assertAlmostEqual(metrics["average_loss_quote"], -23.8)
+        self.assertAlmostEqual(metrics["profit_factor"], 9.8 / 23.8)
+        self.assertTrue(math.isfinite(metrics["annualized_volatility_pct"]))
+        self.assertTrue(math.isfinite(metrics["sharpe_ratio"]))
+        self.assertTrue(math.isfinite(metrics["sortino_ratio"]))
+
+    def test_cash_and_buy_and_hold_baselines_are_aligned_and_costed(self) -> None:
+        report = build_performance_report(_simulator_result(), _history())
+        baselines = report["baselines"]
+        cash = baselines["no_trade_cash"]["metrics"]
+        buy_hold = baselines["buy_and_hold_spot"]["metrics"]
+
+        self.assertEqual(
+            baselines["no_trade_cash"]["label"],
+            "No-trade cash baseline (not a strategy result)",
+        )
+        self.assertAlmostEqual(cash["initial_equity_quote"], 1_000.0)
+        self.assertAlmostEqual(cash["final_equity_quote"], 1_000.0)
+        self.assertAlmostEqual(cash["net_return_pct"], 0.0)
+        self.assertAlmostEqual(cash["turnover_quote"], 0.0)
+        self.assertEqual(cash["average_exposure_pct"], 0.0)
+        self.assertIsNone(cash["sharpe_ratio"])
+        self.assertIn("zero", cash["unavailable_reasons"]["sharpe_ratio"])
+
+        self.assertIn("not a strategy result", baselines["buy_and_hold_spot"]["label"])
+        expected_gross = 1_000.0 / 1.01
+        expected_quantity = expected_gross / 100.0
+        expected_fee = expected_gross * 0.01
+        expected_final_equity = expected_quantity * 90.0
+        self.assertAlmostEqual(buy_hold["total_fees_quote"], expected_fee)
+        self.assertAlmostEqual(
+            buy_hold["final_equity_quote"], expected_final_equity
+        )
+        self.assertAlmostEqual(
+            baselines["buy_and_hold_spot"]["ending_inventory"][SYMBOL],
+            expected_quantity,
+        )
+
+    def test_insufficient_samples_and_undefined_trade_metrics_are_explained(self) -> None:
+        history = _history(1)
+        result = _simulator_result(history)
+        report = build_performance_report(result, history)
+        metrics = report["metrics"]
+
+        self.assertIsNone(metrics["annualized_volatility_pct"])
+        self.assertIsNone(metrics["sharpe_ratio"])
+        self.assertIsNone(metrics["sortino_ratio"])
+        self.assertIn(
+            "At least two",
+            metrics["unavailable_reasons"]["annualized_volatility_pct"],
+        )
+        self.assertEqual(metrics["trade_count"], 0)
+        self.assertIsNone(metrics["win_rate_pct"])
+        self.assertIsNone(metrics["average_win_quote"])
+        self.assertIsNone(metrics["average_loss_quote"])
+        self.assertIsNone(metrics["profit_factor"])
+        self.assertIn("No completed trades", metrics["unavailable_reasons"]["win_rate_pct"])
+
+    def test_report_contains_period_assumptions_notice_and_is_reproducible(self) -> None:
+        report = build_performance_report(_simulator_result(), _history())
+        markdown = render_performance_report_markdown(report)
+
+        self.assertEqual(report["metadata"]["data_period"]["candle_count"], 6)
+        self.assertEqual(
+            report["metadata"]["data_period"]["start_candle_open"],
+            "2025-01-01T00:00:00Z",
+        )
+        self.assertEqual(
+            report["metadata"]["data_period"]["end_candle_close"],
+            "2025-01-01T06:00:00Z",
+        )
+        self.assertIn("does not establish", report["notice"])
+        self.assertIn("not a strategy result", markdown)
+        self.assertIn("OHLCV simulation only", markdown)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            json_path = Path(temp_dir) / "report.json"
+            markdown_path = Path(temp_dir) / "report.md"
+            write_performance_report(report, json_path, markdown_path)
+            first_json = json_path.read_text(encoding="utf-8")
+            first_markdown = markdown_path.read_text(encoding="utf-8")
+            write_performance_report(report, json_path, markdown_path)
+            self.assertEqual(json_path.read_text(encoding="utf-8"), first_json)
+            self.assertEqual(markdown_path.read_text(encoding="utf-8"), first_markdown)
+            self.assertEqual(json.loads(first_json), report)
+
+    def test_curve_alignment_and_fee_reconciliation_are_required(self) -> None:
+        history = _history()
+        mismatched_curve = _simulator_result()
+        mismatched_curve["equity_curve"] = list(mismatched_curve["equity_curve"])
+        mismatched_curve["equity_curve"][0] = dict(
+            mismatched_curve["equity_curve"][0],
+            decision_timestamp="2025-01-01T00:30:00Z",
+        )
+        with self.assertRaisesRegex(MetricsInputError, "does not align"):
+            build_performance_report(mismatched_curve, history)
+
+        mismatched_fees = _simulator_result()
+        mismatched_fees["fees_paid"] = 13.0
+        with self.assertRaisesRegex(MetricsInputError, "does not reconcile"):
+            build_performance_report(mismatched_fees, history)
+
+
+if __name__ == "__main__":
+    unittest.main()
