@@ -100,9 +100,10 @@ class AutopilotTests(unittest.TestCase):
         self.assertFalse(stored[-1]["llm_called"])
 
     def test_hourly_cap_prevents_llm_call_even_for_a_new_candle(self) -> None:
-        autopilot.append_event(
-            self._prior_analysis_event("2025-01-01T01:00:00Z")
-        )
+        previous = self._prior_analysis_event("2025-01-01T01:00:00Z")
+        previous["llm_call_id"] = "previous-call"
+        autopilot.append_event({**previous, "event_type": "LLM_ATTEMPT"})
+        autopilot.append_event(previous)
         snapshot = _snapshot("2025-01-01T02:00:00Z")
         with (
             patch.object(autopilot, "get_market_snapshot", return_value=snapshot),
@@ -173,9 +174,20 @@ class AutopilotTests(unittest.TestCase):
         now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
         autopilot.append_event(
             {
+                "event_type": "LLM_ATTEMPT",
+                "timestamp": now,
+                "llm_called": True,
+                "llm_call_id": "report-call",
+                "signal": None,
+                "execution_status": "PENDING",
+            }
+        )
+        autopilot.append_event(
+            {
                 "event_type": "CYCLE",
                 "timestamp": now,
                 "llm_called": True,
+                "llm_call_id": "report-call",
                 "signal": "BUY",
                 "execution_status": "EXECUTED",
             }

@@ -1,9 +1,12 @@
 """Loopback-only FastAPI dashboard for the demo trading pipeline."""
 
 import math
+import subprocess
+import sys
 import threading
 from collections.abc import Mapping
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 import ccxt
@@ -38,6 +41,11 @@ STATE_LOCK = threading.Lock()
 LATEST_RUN: dict[str, Any] | None = None
 RECENT_LOGS: list[dict[str, str]] = []
 MAX_LOG_ENTRIES = 50
+PROJECT_ROOT = Path(__file__).resolve().parent
+AUTOPILOT_WORKER_LOG_PATH = PROJECT_ROOT / "logs" / "autopilot_worker.log"
+AUTOPILOT_PROCESS_LOCK = threading.Lock()
+AUTOPILOT_PROCESS: subprocess.Popen | None = None
+AUTOPILOT_LOG_HANDLE = None
 
 app = FastAPI(
     title="Multi-Agent Demo Trading Dashboard",
@@ -55,6 +63,10 @@ class AnalysisRequest(BaseModel):
 class ExecutionRequest(BaseModel):
     dry_run: bool = True
     confirm: bool = False
+
+
+class AutopilotStartRequest(BaseModel):
+    confirm_execution: bool = False
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -83,11 +95,105 @@ def dashboard_state() -> dict[str, Any]:
 
 @app.get("/api/autopilot")
 def autopilot_state() -> dict[str, Any]:
-    return {
-        "status": autopilot_service.get_autopilot_status(),
-        "recent_events": autopilot_service.read_recent_events(limit=20),
-        "latest_report": autopilot_service.read_latest_report(),
-    }
+    try:
+        managed_running = _managed_autopilot_running()
+        status = autopilot_service.get_autopilot_status()
+        status["dashboard_process_running"] = managed_running
+        if managed_running:
+            status["worker_status"] = "RUNNING"
+        return {
+            "status": status,
+            "recent_events": autopilot_service.read_recent_events(limit=20),
+            "latest_report": autopilot_service.read_latest_report(),
+        }
+    except autopilot_service.EventLogError:
+        raise HTTPException(
+            status_code=503, detail="Could not read persistent autopilot data."
+        ) from None
+
+
+@app.post("/api/autopilot/start")
+def start_autopilot_worker(
+    request: AutopilotStartRequest,
+) -> dict[str, Any]:
+    global AUTOPILOT_PROCESS, AUTOPILOT_LOG_HANDLE
+    if not USE_TESTNET:
+        raise HTTPException(
+            status_code=403, detail="Autopilot is restricted to Binance Spot Testnet."
+        )
+    if not AUTOPILOT_ENABLED:
+        raise HTTPException(
+            status_code=409,
+            detail="Set AUTOPILOT_ENABLED=True in .env and restart the dashboard first.",
+        )
+    if ALLOW_TESTNET_EXECUTION and not request.confirm_execution:
+        raise HTTPException(
+            status_code=400,
+            detail="Explicitly confirm autonomous Testnet execution before starting.",
+        )
+
+    with AUTOPILOT_PROCESS_LOCK:
+        if AUTOPILOT_PROCESS is not None and AUTOPILOT_PROCESS.poll() is None:
+            return {
+                "status": "RUNNING",
+                "started": False,
+                "pid": AUTOPILOT_PROCESS.pid,
+                "message": "The dashboard-managed autopilot worker is already running.",
+            }
+        _close_autopilot_log_locked()
+        try:
+            AUTOPILOT_WORKER_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+            AUTOPILOT_LOG_HANDLE = AUTOPILOT_WORKER_LOG_PATH.open(
+                "a", encoding="utf-8"
+            )
+            AUTOPILOT_PROCESS = subprocess.Popen(
+                [sys.executable, str(PROJECT_ROOT / "autopilot.py")],
+                cwd=PROJECT_ROOT,
+                stdin=subprocess.DEVNULL,
+                stdout=AUTOPILOT_LOG_HANDLE,
+                stderr=subprocess.STDOUT,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except (OSError, ValueError) as error:
+            _close_autopilot_log_locked()
+            AUTOPILOT_PROCESS = None
+            raise HTTPException(
+                status_code=500,
+                detail=f"Could not start autopilot ({type(error).__name__}).",
+            ) from None
+        return {
+            "status": "STARTING",
+            "started": True,
+            "pid": AUTOPILOT_PROCESS.pid,
+            "message": "Autopilot worker started; it will write output to logs/autopilot_worker.log.",
+        }
+
+
+@app.post("/api/autopilot/stop")
+def stop_autopilot_worker() -> dict[str, Any]:
+    global AUTOPILOT_PROCESS
+    with AUTOPILOT_PROCESS_LOCK:
+        process = AUTOPILOT_PROCESS
+        if process is None or process.poll() is not None:
+            _close_autopilot_log_locked()
+            AUTOPILOT_PROCESS = None
+            return {"status": "STOPPED", "stopped": False}
+        try:
+            process.terminate()
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=5)
+        except OSError as error:
+            raise HTTPException(
+                status_code=500,
+                detail=f"Could not stop autopilot ({type(error).__name__}).",
+            ) from None
+        finally:
+            if process.poll() is not None:
+                AUTOPILOT_PROCESS = None
+                _close_autopilot_log_locked()
+        return {"status": "STOPPED", "stopped": True}
 
 
 @app.post("/api/autopilot/report")
@@ -98,6 +204,25 @@ def generate_autopilot_report() -> dict[str, Any]:
         raise HTTPException(
             status_code=502, detail="Could not generate the autopilot report."
         ) from None
+
+
+def _managed_autopilot_running() -> bool:
+    global AUTOPILOT_PROCESS
+    with AUTOPILOT_PROCESS_LOCK:
+        if AUTOPILOT_PROCESS is None:
+            return False
+        if AUTOPILOT_PROCESS.poll() is None:
+            return True
+        AUTOPILOT_PROCESS = None
+        _close_autopilot_log_locked()
+        return False
+
+
+def _close_autopilot_log_locked() -> None:
+    global AUTOPILOT_LOG_HANDLE
+    if AUTOPILOT_LOG_HANDLE is not None:
+        AUTOPILOT_LOG_HANDLE.close()
+        AUTOPILOT_LOG_HANDLE = None
 
 
 @app.get("/api/balances")
@@ -306,81 +431,159 @@ DASHBOARD_HTML = r"""<!doctype html>
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Demo Trading Dashboard</title>
   <style>
-    :root { color-scheme: dark; --bg:#0b1220; --panel:#121c2d; --line:#26364d; --muted:#91a1b8; --text:#edf3fb; --accent:#62d5a5; --red:#ff7f87; --amber:#f5c66b; }
+    :root { color-scheme:light; --bg:#f4f7fb; --panel:#fff; --line:#dce4ee; --muted:#66758a; --text:#17263a; --accent:#14865d; --red:#c13d4b; --amber:#9a6500; --blue:#2563a6; }
     * { box-sizing:border-box; }
-    body { margin:0; background:radial-gradient(ellipse at top,#17253a,var(--bg) 60%); color:var(--text); font:15px/1.5 system-ui,-apple-system,Segoe UI,sans-serif; }
-    main { max-width:1240px; margin:auto; padding:28px 20px 56px; }
-    header { display:flex; align-items:flex-start; justify-content:space-between; gap:20px; margin-bottom:22px; }
-    h1 { margin:0 0 5px; font-size:clamp(24px,4vw,34px); letter-spacing:-.03em; }
-    h2 { margin:0 0 14px; font-size:17px; }
+    body { margin:0; background:var(--bg); color:var(--text); font:15px/1.5 system-ui,-apple-system,Segoe UI,sans-serif; }
+    main { max-width:1320px; margin:auto; padding:24px 24px 36px; }
+    header { display:flex; align-items:center; justify-content:space-between; gap:24px; margin-bottom:22px; padding:20px 24px; background:var(--panel); border:1px solid var(--line); border-radius:5px; }
+    .brand { display:flex; align-items:center; gap:14px; min-width:0; }
+    .brand-mark { width:48px; height:48px; display:grid; place-items:center; flex:0 0 auto; border-radius:5px; color:#fff; background:#174c7e; }
+    .brand-mark svg { width:26px; height:26px; }
+    .header-copy { min-width:0; }
+    .header-kicker { margin:0 0 2px; color:var(--blue); font-size:10px; font-weight:800; letter-spacing:.12em; text-transform:uppercase; }
+    h1 { margin:0; font-size:clamp(22px,3vw,30px); letter-spacing:-.035em; line-height:1.2; }
+    .header-subtitle { margin:5px 0 0; font-size:13px; }
+    .header-meta { display:flex; max-width:42%; flex-direction:column; align-items:flex-end; gap:5px; }
+    .header-meta .badge { white-space:normal; }
+    .meta-label { color:var(--muted); font-size:10px; font-weight:750; letter-spacing:.08em; text-transform:uppercase; }
+    h2 { display:flex; align-items:center; gap:9px; margin:0 0 14px; font-size:17px; }
+    h2 svg { width:19px; height:19px; color:var(--blue); flex:0 0 auto; }
     p { margin:4px 0; color:var(--muted); }
-    .badge { display:inline-flex; align-items:center; gap:8px; border:1px solid #29664f; border-radius:999px; padding:7px 12px; color:var(--accent); background:#10251f; font-weight:700; white-space:nowrap; }
+    .badge { display:inline-flex; align-items:center; gap:8px; border:1px solid #b9dfcd; border-radius:5px; padding:7px 12px; color:#126c49; background:#eff9f3; font-weight:700; white-space:nowrap; }
     .badge:before { content:""; width:8px; height:8px; border-radius:50%; background:currentColor; }
-    .controls,.panel { background:rgba(18,28,45,.94); border:1px solid var(--line); border-radius:16px; padding:18px; box-shadow:0 10px 30px #0002; }
+    .controls,.panel { background:var(--panel); border:1px solid var(--line); border-radius:5px; padding:18px; }
     .controls { display:flex; flex-wrap:wrap; align-items:end; gap:12px; margin-bottom:16px; }
+    .autopilot-controls { display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
     label { color:var(--muted); font-size:13px; display:flex; flex-direction:column; gap:6px; }
-    select,button { font:inherit; border-radius:9px; border:1px solid var(--line); padding:10px 12px; color:var(--text); background:#0d1726; }
-    button { cursor:pointer; font-weight:700; background:#1b2c43; transition:filter .15s,transform .15s; }
-    button:hover:not(:disabled) { filter:brightness(1.2); transform:translateY(-1px); }
-    button.primary { color:#08150f; border-color:var(--accent); background:var(--accent); }
-    button.danger { border-color:#87464f; color:#ffd9dc; background:#45242a; }
+    select,button { font:inherit; border-radius:5px; border:1px solid #cbd6e2; padding:10px 12px; color:var(--text); background:#fff; }
+    button { cursor:pointer; font-weight:700; background:#f7f9fc; transition:background .15s,border-color .15s; }
+    button:hover:not(:disabled) { background:#edf3f9; border-color:#9eafc2; }
+    button:focus-visible,input:focus-visible,select:focus-visible { outline:3px solid #9cc8f3; outline-offset:2px; }
+    button.primary { color:#fff; border-color:#174c7e; background:#174c7e; }
+    button.primary:hover:not(:disabled) { background:#103c67; }
+    button.danger { border-color:#e4bfc3; color:#a83240; background:#fff7f7; }
+    button svg { width:16px; height:16px; vertical-align:-3px; margin-right:6px; }
     button:disabled { opacity:.45; cursor:not-allowed; }
     .check { flex-direction:row; align-items:center; padding:0 4px 10px; }
     .grid { display:grid; grid-template-columns:repeat(12,minmax(0,1fr)); gap:16px; }
     .span-4 { grid-column:span 4; } .span-5 { grid-column:span 5; } .span-7 { grid-column:span 7; } .span-8 { grid-column:span 8; } .span-12 { grid-column:span 12; }
     .metrics { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:10px; }
-    .metric { padding:12px; border-radius:11px; background:#0d1726; border:1px solid #1d2b40; min-width:0; }
+    .metric { padding:12px; border-radius:5px; background:#f8fafc; border:1px solid var(--line); min-width:0; }
     .metric span { display:block; color:var(--muted); font-size:12px; }
     .metric strong { display:block; margin-top:4px; font-size:17px; overflow-wrap:anywhere; }
-    .row { display:flex; justify-content:space-between; gap:12px; padding:8px 0; border-bottom:1px solid #202e42; }
+    .row { display:flex; justify-content:space-between; gap:12px; padding:8px 0; border-bottom:1px solid #e8edf3; }
     .row:last-child { border-bottom:0; } .row span:first-child { color:var(--muted); }
-    .pill { display:inline-block; padding:3px 9px; border-radius:999px; font-size:12px; font-weight:800; background:#233047; }
-    .BUY,.APPROVED,.EXECUTED { color:var(--accent); background:#123328; }
-    .SELL,.REJECTED,.FAILED { color:var(--red); background:#3b2028; }
-    .HOLD,.SKIPPED,.DRY_RUN { color:var(--amber); background:#392f1c; }
+    .pill { display:inline-block; padding:3px 9px; border-radius:5px; font-size:12px; font-weight:800; background:#eef2f6; }
+    .BUY,.APPROVED,.EXECUTED { color:#126c49; background:#e8f6ee; }
+    .SELL,.REJECTED,.FAILED { color:#a83240; background:#fff0f1; }
+    .HOLD,.SKIPPED,.DRY_RUN { color:#805600; background:#fff6df; }
     .list { margin:0; padding-left:19px; } .list li { margin:5px 0; }
     .subtle { color:var(--muted); font-size:13px; }
     .status { min-height:24px; margin:0 0 12px; color:var(--muted); }
     .table-wrap { overflow:auto; }
     table { border-collapse:collapse; width:100%; min-width:580px; text-align:left; }
-    th,td { padding:10px 8px; border-bottom:1px solid #202e42; vertical-align:top; }
+    th,td { padding:10px 8px; border-bottom:1px solid #e8edf3; vertical-align:top; }
     th { color:var(--muted); font-size:12px; font-weight:600; }
     td { font-size:13px; }
-    .warning { color:var(--amber); border-left:3px solid var(--amber); padding:9px 12px; background:#241f16; border-radius:5px; font-size:13px; }
-    @media (max-width:850px) { .span-4,.span-5,.span-7,.span-8 { grid-column:span 12; } header { flex-direction:column; } }
-    @media (max-width:560px) { main { padding:18px 12px 36px; } .controls { align-items:stretch; } .controls>* { flex:1 1 100%; } .check { padding:5px 0; } .metrics { grid-template-columns:repeat(2,minmax(0,1fr)); } }
+    .warning { color:#805600; border-left:3px solid #d59a22; padding:9px 12px; background:#fff8e7; border-radius:5px; font-size:13px; }
+    .asset-list { margin-top:12px; }
+    .asset-toolbar { display:flex; align-items:end; gap:10px; margin-top:14px; }
+    .asset-search { flex:1 1 auto; min-width:0; }
+    .asset-page-size { flex:0 0 112px; }
+    .asset-toolbar input,.asset-toolbar select { width:100%; min-width:0; padding:9px 10px; border:1px solid #cbd6e2; border-radius:5px; background:#fff; color:var(--text); font:inherit; }
+    .asset-heading,.asset-row { display:grid; grid-template-columns:minmax(125px,1.3fr) minmax(100px,1fr) minmax(100px,1fr); align-items:center; gap:12px; }
+    .asset-heading { padding:0 8px 8px; color:var(--muted); font-size:11px; font-weight:700; text-transform:uppercase; letter-spacing:.06em; }
+    .asset-row { padding:10px 8px; border-top:1px solid #e8edf3; }
+    .asset-name { display:flex; align-items:center; gap:10px; min-width:0; }
+    .asset-icon { display:grid; place-items:center; width:36px; height:36px; flex:0 0 auto; overflow:hidden; border:1px solid #e6ebf1; border-radius:50%; font-size:12px; font-weight:800; color:#fff; background:#52677f; }
+    .asset-icon.btc { background:#e89422; } .asset-icon.eth { background:#6275b8; } .asset-icon.bnb { background:#c99516; } .asset-icon.usdt { background:#299878; }
+    .asset-icon img { display:none; width:100%; height:100%; object-fit:cover; }
+    .asset-icon.has-image { color:transparent; background:#fff; }
+    .asset-icon.has-image img { display:block; }
+    .asset-symbol { display:block; font-weight:750; line-height:1.2; }
+    .asset-fullname { display:block; margin-top:3px; color:var(--muted); font-size:11px; }
+    .asset-amount { text-align:right; font-size:13px; font-variant-numeric:tabular-nums; overflow-wrap:anywhere; }
+    .asset-empty { grid-column:1/-1; padding:18px 8px; border-top:1px solid #e8edf3; color:var(--muted); font-size:13px; }
+    .asset-pagination { display:flex; align-items:center; justify-content:space-between; gap:8px; margin-top:12px; }
+    .asset-page-info { color:var(--muted); font-size:11px; }
+    .asset-pagination button { padding:6px 9px; font-size:12px; }
+    .asset-pagination button:disabled { opacity:.45; }
+    .skeleton { position:relative; overflow:hidden; background:#e9eef4; border-radius:4px; }
+    .skeleton:after { position:absolute; inset:0; content:""; transform:translateX(-100%); background:linear-gradient(90deg,transparent,rgba(255,255,255,.72),transparent); animation:shimmer 1.35s infinite; }
+    @keyframes shimmer { to { transform:translateX(100%); } }
+    .skeleton-circle { width:36px; height:36px; border-radius:50%; }
+    .skeleton-line { height:10px; }
+    .skeleton-name { width:66px; margin-bottom:6px; }
+    .skeleton-subtitle { width:44px; height:8px; }
+    .skeleton-number { width:72px; height:12px; justify-self:end; }
+    .loading-spinner { display:inline-block; width:15px; height:15px; margin-right:8px; vertical-align:-3px; border:2px solid currentColor; border-right-color:transparent; border-radius:50%; animation:spin .7s linear infinite; }
+    @keyframes spin { to { transform:rotate(360deg); } }
+    button.is-loading { cursor:wait; }
+    .confirm-dialog { width:min(440px,calc(100% - 32px)); padding:0; border:1px solid var(--line); border-radius:5px; color:var(--text); background:#fff; }
+    .confirm-dialog::backdrop { background:rgba(19,34,52,.48); }
+    .dialog-content { position:relative; padding:26px; }
+    .dialog-close { position:absolute; top:12px; right:12px; width:34px; height:34px; padding:0; border:0; background:transparent; color:var(--muted); font-size:22px; }
+    .dialog-icon { display:grid; place-items:center; width:42px; height:42px; margin-bottom:16px; border-radius:5px; color:#805600; background:#fff5da; }
+    .dialog-icon svg { width:23px; height:23px; }
+    .dialog-eyebrow { margin:0 0 5px; color:var(--muted); font-size:11px; font-weight:800; letter-spacing:.1em; text-transform:uppercase; }
+    .dialog-content h2 { margin:0 0 8px; font-size:21px; }
+    .dialog-copy { margin:0; line-height:1.6; }
+    .dialog-actions { display:flex; justify-content:flex-end; gap:10px; margin-top:24px; }
+    .dialog-actions .primary { color:#fff; border-color:#174c7e; background:#174c7e; }
+    @media (prefers-reduced-motion:reduce) { *,*:before,*:after { scroll-behavior:auto !important; animation-duration:.01ms !important; animation-iteration-count:1 !important; } }
+    footer { border-top:1px solid var(--line); background:#fff; }
+    .footer-inner { display:flex; justify-content:space-between; align-items:center; gap:16px; max-width:1240px; margin:auto; padding:18px 20px; color:var(--muted); font-size:12px; }
+    .footer-mark { display:inline-flex; align-items:center; gap:7px; color:#42536a; font-weight:700; }
+    .footer-mark svg { width:16px; height:16px; color:var(--blue); }
+    @media (max-width:1000px) { .span-4,.span-5,.span-7,.span-8 { grid-column:span 12; } }
+    @media (max-width:650px) { main { padding:14px 12px 24px; } header { flex-direction:column; align-items:flex-start; padding:16px; } .header-meta { align-items:flex-start; } .brand { align-items:flex-start; } .badge { white-space:normal; } .controls { align-items:stretch; } .controls>* { flex:1 1 100%; } .check { padding:5px 0; } .metrics { grid-template-columns:repeat(2,minmax(0,1fr)); } .asset-toolbar { align-items:stretch; } .asset-page-size { flex-basis:100px; } .asset-heading,.asset-row { grid-template-columns:minmax(94px,1fr) minmax(74px,.8fr) minmax(74px,.8fr); gap:6px; } .asset-row { padding:10px 2px; } .asset-icon { width:29px; height:29px; font-size:10px; } .asset-name { gap:7px; } .asset-amount { font-size:12px; } .footer-inner { align-items:flex-start; flex-direction:column; padding:16px 12px; } }
   </style>
 </head>
 <body>
 <main>
   <header>
-    <div><h1>Demo Trading Dashboard</h1><p>Closed-candle analysis · deterministic risk checks · no live trading</p></div>
-    <div class="badge" id="environmentBadge">Checking environment…</div>
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 17.5 8.5 12l4 4L21 7.5"/><path d="M15.5 7.5H21V13"/></svg></div>
+      <div class="header-copy">
+        <p class="header-kicker">Multi-agent trading terminal</p>
+        <h1>Demo Trading Dashboard</h1>
+        <p class="header-subtitle">Market insights, portfolio balances, and risk controls in one place.</p>
+      </div>
+    </div>
+    <div class="header-meta">
+      <span class="meta-label">Environment</span>
+      <div class="badge" id="environmentBadge">Checking environment…</div>
+    </div>
   </header>
   <div class="controls">
     <label>Symbol<select id="symbol"><option>BTC/USDT</option><option>ETH/USDT</option><option>BNB/USDT</option></select></label>
     <label>Timeframe<select id="timeframe"><option>1h</option><option>15m</option><option>4h</option><option>1d</option></select></label>
-    <button class="primary" id="analyzeButton">Run Analysis &amp; Risk Check</button>
-    <button id="dryRunButton">Dry Run Order</button>
+    <button class="primary" id="analyzeButton"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3v18h18"/><path d="m7 14 4-4 3 3 6-7"/></svg>Run Analysis &amp; Risk Check</button>
+    <button id="dryRunButton"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 20 7v5c0 5-3.5 8-8 9-4.5-1-8-4-8-9V7l8-4Z"/><path d="M12 8v5m0 3h.01"/></svg>Dry Run Order</button>
     <label class="check"><input type="checkbox" id="dryRunToggle" checked> Dry run (default)</label>
     <label class="check"><input type="checkbox" id="confirmToggle"> I explicitly confirm a Testnet order</label>
-    <button class="danger" id="executeButton">Execute Demo Order</button>
+    <button class="danger" id="executeButton"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 20 6v5c0 5-3.4 8.3-8 10-4.6-1.7-8-5-8-10V6l8-3Z"/><path d="m9 12 2 2 4-4"/></svg><span id="executeButtonLabel">Execute Demo Order</span></button>
   </div>
   <p class="warning">Orders are disabled by default. A real order can only target Binance Spot Testnet and requires both ALLOW_TESTNET_EXECUTION=True and explicit confirmation.</p>
   <p class="status" id="statusLine" role="status">Ready. Run an analysis to populate the dashboard.</p>
   <section class="grid">
     <article class="panel span-4">
-      <h2>Demo account balances</h2>
-      <p class="subtle" id="balanceMessage">Loading testnet balances…</p>
+      <h2><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="5"/><path d="M16 5.5a5 5 0 0 1 0 9M6 8h4m-2-2v4M5 18h14M8 15v3m8-3v3"/></svg>Demo account balances</h2>
+      <p class="subtle" id="balanceMessage" role="status">Loading testnet balances…</p>
+      <div class="asset-toolbar">
+        <label class="asset-search">Search currencies<input id="assetSearch" type="search" placeholder="Name or ticker" autocomplete="off"></label>
+        <label class="asset-page-size">Per page<select id="assetPageSize"><option value="5">5</option><option value="10">10</option><option value="20">20</option></select></label>
+      </div>
       <div id="balances"></div>
+      <div class="asset-pagination" id="assetPagination" aria-live="polite"></div>
     </article>
     <article class="panel span-8">
-      <h2>Market snapshot</h2>
-      <p class="subtle" id="marketLabel">No snapshot loaded.</p>
+      <h2><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3v18h18"/><path d="m7 14 4-4 3 3 6-7"/></svg>Market snapshot</h2>
+      <p class="subtle" id="marketLabel">Choose a market and run analysis to load a snapshot.</p>
       <div class="metrics" id="marketMetrics"></div>
     </article>
     <article class="panel span-5">
-      <h2>Technical Analyst</h2>
+      <h2><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19V5m0 14h16"/><path d="m7 15 4-4 3 2 5-6"/><circle cx="19" cy="7" r="1"/></svg>Technical Analyst</h2>
       <div class="row"><span>Signal / trend</span><strong id="signal">—</strong></div>
       <div class="row"><span>Confidence</span><strong id="confidence">—</strong></div>
       <div class="row"><span>Rationale</span><span id="rationale">Run analysis to view.</span></div>
@@ -389,7 +592,7 @@ DASHBOARD_HTML = r"""<!doctype html>
       <ul class="list" id="observations"></ul>
     </article>
     <article class="panel span-7">
-      <h2>Risk Manager</h2>
+      <h2><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 20 6v5c0 5-3.4 8.3-8 10-4.6-1.7-8-5-8-10V6l8-3Z"/><path d="m9 12 2 2 4-4"/></svg>Risk Manager</h2>
       <div class="metrics" id="riskMetrics"></div>
       <h3 class="subtle">Deterministic checks</h3>
       <ul class="list" id="riskReasons"></ul>
@@ -403,8 +606,13 @@ DASHBOARD_HTML = r"""<!doctype html>
     <article class="panel span-12">
       <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
         <div><h2>Autopilot &amp; continuous report</h2><p class="subtle" id="autopilotStatus">Checking worker status…</p></div>
-        <button id="generateReportButton">Generate Report Now / Refresh</button>
+        <div class="autopilot-controls">
+          <button class="primary" id="startAutopilotButton" disabled>Start Autopilot</button>
+          <button class="danger" id="stopAutopilotButton" disabled>Stop Autopilot</button>
+          <button id="generateReportButton"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 7v5h-5"/><path d="M4.9 9A7.5 7.5 0 0 1 18 6l2 6M4 17v-5h5"/><path d="M19.1 15A7.5 7.5 0 0 1 6 18l-2-6"/></svg>Generate Report Now / Refresh</button>
+        </div>
       </div>
+      <p class="subtle" id="autopilotHint">Starting the worker requires AUTOPILOT_ENABLED=True in .env and a dashboard restart.</p>
       <div class="metrics" id="reportMetrics"></div>
       <p class="subtle" id="portfolioReport"></p>
       <h3 class="subtle">Persistent autopilot events</h3>
@@ -414,14 +622,65 @@ DASHBOARD_HTML = r"""<!doctype html>
     </article>
   </section>
 </main>
+<footer>
+  <div class="footer-inner">
+    <span class="footer-mark"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 17.5 8.5 12l4 4L21 7.5"/><path d="M15.5 7.5H21V13"/></svg>Multi-Agent Trader</span>
+    <span>Demo dashboard · Market data and balances are for informational purposes.</span>
+  </div>
+</footer>
+<dialog id="executionDialog" class="confirm-dialog" aria-labelledby="executionDialogTitle" aria-describedby="executionDialogDescription">
+  <form method="dialog" class="dialog-content">
+    <button class="dialog-close" type="submit" value="cancel" aria-label="Close dialog">×</button>
+    <div class="dialog-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 20 6v5c0 5-3.4 8.3-8 10-4.6-1.7-8-5-8-10V6l8-3Z"/><path d="M12 8v4m0 4h.01"/></svg></div>
+    <p class="dialog-eyebrow">Testnet order confirmation</p>
+    <h2 id="executionDialogTitle">Submit this demo order?</h2>
+    <p class="dialog-copy" id="executionDialogDescription">This will submit the current approved order to Binance Spot Testnet. No live exchange order will be placed.</p>
+    <div class="dialog-actions">
+      <button type="submit" value="cancel">Cancel</button>
+      <button class="primary" type="submit" value="confirm">Submit testnet order</button>
+    </div>
+  </form>
+</dialog>
 <script>
 const $ = id => document.getElementById(id);
 let config = {allow_testnet_execution:false, use_testnet:true, autopilot_enabled:false, execution_available:false};
 let latest = null;
+let balanceAssets = [];
+let balancePage = 1;
 function text(id, value) { $(id).textContent = value == null || value === "" ? "—" : String(value); }
 function fmt(value, digits=6) {
   const n = Number(value);
   return Number.isFinite(n) ? n.toLocaleString(undefined,{maximumFractionDigits:digits}) : "—";
+}
+function setButtonLoading(button, loading) {
+  button.disabled = loading;
+  button.classList.toggle("is-loading", loading);
+  button.setAttribute("aria-busy", String(loading));
+  const spinner = button.querySelector(".loading-spinner");
+  if (loading && !spinner) {
+    const indicator = document.createElement("span");
+    indicator.className = "loading-spinner";
+    indicator.setAttribute("aria-hidden", "true");
+    button.prepend(indicator);
+  } else if (!loading && spinner) {
+    spinner.remove();
+  }
+}
+function renderMetricSkeleton(parent, count) {
+  parent.replaceChildren();
+  for (let index = 0; index < count; index += 1) {
+    const box = document.createElement("div");
+    box.className = "metric";
+    const label = document.createElement("span");
+    label.className = "skeleton skeleton-line";
+    label.style.width = `${52 + (index % 3) * 12}px`;
+    const value = document.createElement("strong");
+    value.className = "skeleton skeleton-line";
+    value.style.width = `${70 + (index % 2) * 18}px`;
+    value.style.height = "17px";
+    box.append(label, value);
+    parent.append(box);
+  }
 }
 function setStatus(message, bad=false) {
   text("statusLine", message);
@@ -446,18 +705,149 @@ function metric(parent, label, value) {
 }
 function renderBalances(data) {
   text("balanceMessage", data.message || "");
+  balanceAssets = Array.isArray(data.assets) ? data.assets : [];
+  renderBalanceList();
+}
+function renderBalanceSkeleton() {
+  text("balanceMessage", "Loading demo balances…");
   const root = $("balances");
   root.replaceChildren();
-  for (const asset of (data.assets || [])) {
-    const row = document.createElement("div");
-    row.className = "row";
-    const name = document.createElement("span");
-    name.textContent = asset.asset;
-    const value = document.createElement("strong");
-    value.textContent = `${fmt(asset.free,8)} free · ${fmt(asset.total,8)} total`;
-    row.append(name,value);
-    root.append(row);
+  const list = document.createElement("div");
+  list.className = "asset-list";
+  const heading = document.createElement("div");
+  heading.className = "asset-heading";
+  for (const label of ["Asset","Free","Total"]) {
+    const column = document.createElement("span");
+    column.textContent = label;
+    heading.append(column);
   }
+  list.append(heading);
+  for (let index = 0; index < 5; index += 1) {
+    const row = document.createElement("div");
+    row.className = "asset-row";
+    const identity = document.createElement("div");
+    identity.className = "asset-name";
+    const icon = document.createElement("span");
+    icon.className = "skeleton skeleton-circle";
+    const labels = document.createElement("span");
+    const ticker = document.createElement("span");
+    ticker.className = "skeleton skeleton-line skeleton-name";
+    const name = document.createElement("span");
+    name.className = "skeleton skeleton-line skeleton-subtitle";
+    labels.append(ticker, name);
+    identity.append(icon, labels);
+    row.append(identity);
+    for (let amount = 0; amount < 2; amount += 1) {
+      const value = document.createElement("span");
+      value.className = "skeleton skeleton-number";
+      row.append(value);
+    }
+    list.append(row);
+  }
+  root.append(list);
+  $("assetPagination").replaceChildren();
+}
+function assetDisplayName(symbol) {
+  return ({BTC:"Bitcoin",ETH:"Ethereum",BNB:"BNB",USDT:"Tether"})[symbol] || "Digital asset";
+}
+function renderBalanceList() {
+  const root = $("balances");
+  root.replaceChildren();
+  const query = $("assetSearch").value.trim().toLowerCase();
+  const filtered = balanceAssets.filter(asset => {
+    const symbol = String(asset.asset || "—");
+    return `${symbol} ${assetDisplayName(symbol)}`.toLowerCase().includes(query);
+  });
+  const pageSize = Number($("assetPageSize").value) || 5;
+  const pageCount = Math.max(1, Math.ceil(filtered.length / pageSize));
+  balancePage = Math.min(balancePage, pageCount);
+  const firstIndex = (balancePage - 1) * pageSize;
+  const pageAssets = filtered.slice(firstIndex, firstIndex + pageSize);
+  const list = document.createElement("div");
+  list.className = "asset-list";
+  const heading = document.createElement("div");
+  heading.className = "asset-heading";
+  for (const label of ["Asset","Free","Total"]) {
+    const column = document.createElement("span");
+    column.textContent = label;
+    heading.append(column);
+  }
+  list.append(heading);
+  if (!pageAssets.length) {
+    const empty = document.createElement("div");
+    empty.className = "asset-empty";
+    empty.textContent = query ? "No currencies match your search." : "No currencies to display.";
+    list.append(empty);
+  }
+  for (const asset of pageAssets) {
+    const symbol = String(asset.asset || "—");
+    const row = document.createElement("div");
+    row.className = "asset-row";
+    const name = document.createElement("div");
+    name.className = "asset-name";
+    const badge = document.createElement("span");
+    const ticker = symbol.toLowerCase();
+    badge.className = `asset-icon ${["btc","eth","bnb","usdt"].includes(ticker) ? ticker : ""}`;
+    badge.setAttribute("aria-hidden", "true");
+    badge.textContent = symbol === "USDT" ? "₮" : symbol.slice(0, 1);
+    const iconCodes = {BTC:"btc",ETH:"eth",BNB:"bnb",USDT:"usdt"};
+    const iconCode = Object.prototype.hasOwnProperty.call(iconCodes, symbol) ? iconCodes[symbol] : "";
+    if (iconCode) {
+      const image = document.createElement("img");
+      image.alt = "";
+      image.loading = "lazy";
+      image.decoding = "async";
+      image.referrerPolicy = "no-referrer";
+      image.addEventListener("load", () => badge.classList.add("has-image"), {once:true});
+      image.addEventListener("error", () => image.remove(), {once:true});
+      badge.append(image);
+      image.src = `https://raw.githubusercontent.com/spothq/cryptocurrency-icons/master/32/color/${iconCode}.png`;
+    }
+    const labels = document.createElement("span");
+    const tickerLabel = document.createElement("span");
+    tickerLabel.className = "asset-symbol";
+    tickerLabel.textContent = symbol;
+    const fullName = document.createElement("span");
+    fullName.className = "asset-fullname";
+    fullName.textContent = assetDisplayName(symbol);
+    labels.append(tickerLabel, fullName);
+    name.append(badge, labels);
+    row.append(name);
+    for (const amount of [asset.free, asset.total]) {
+      const value = document.createElement("strong");
+      value.className = "asset-amount";
+      value.textContent = fmt(amount, 8);
+      row.append(value);
+    }
+    list.append(row);
+  }
+  root.append(list);
+  const pagination = $("assetPagination");
+  pagination.replaceChildren();
+  const start = filtered.length ? firstIndex + 1 : 0;
+  const end = Math.min(firstIndex + pageSize, filtered.length);
+  const pageInfo = document.createElement("span");
+  pageInfo.className = "asset-page-info";
+  pageInfo.textContent = `${start}–${end} of ${filtered.length} · Page ${balancePage}/${pageCount}`;
+  const previous = document.createElement("button");
+  previous.type = "button";
+  previous.textContent = "Previous";
+  previous.setAttribute("aria-label", "Previous page of currencies");
+  previous.disabled = balancePage <= 1;
+  previous.addEventListener("click", () => {
+    balancePage -= 1;
+    renderBalanceList();
+  });
+  const next = document.createElement("button");
+  next.type = "button";
+  next.textContent = "Next";
+  next.setAttribute("aria-label", "Next page of currencies");
+  next.disabled = balancePage >= pageCount;
+  next.addEventListener("click", () => {
+    balancePage += 1;
+    renderBalanceList();
+  });
+  pagination.append(pageInfo, previous, next);
 }
 function renderLatest(data) {
   latest = data;
@@ -542,16 +932,31 @@ function renderLogs(rows) {
 function renderAutopilot(data) {
   const status = data.status || {};
   text("autopilotStatus", `Worker ${status.worker_status || "UNKNOWN"} · configured ${status.enabled ? "ON" : "OFF"} · ${status.last_cycle_at ? "last cycle " + status.last_cycle_at : "no cycle recorded"}`);
+  const managedRunning = status.dashboard_process_running === true;
+  $("startAutopilotButton").disabled = !config.autopilot_enabled || !config.use_testnet || managedRunning;
+  $("stopAutopilotButton").disabled = !managedRunning;
+  text(
+    "autopilotHint",
+    !config.autopilot_enabled
+      ? "To start from this dashboard, set AUTOPILOT_ENABLED=True in .env and restart the dashboard."
+      : config.allow_testnet_execution
+        ? "Autonomous Testnet orders are enabled by configuration; starting requires an extra confirmation."
+        : "Analysis can run, but automatic orders remain disabled because ALLOW_TESTNET_EXECUTION=False."
+  );
   const report = data.latest_report;
   const metrics = $("reportMetrics");
   metrics.replaceChildren();
   if (report) {
+    const portfolio = report.testnet_portfolio || {};
+    const balanceSummary = (portfolio.balances || [])
+      .map(asset => `${asset.asset} ${fmt(asset.total,8)}`)
+      .join(", ");
     for (const [label,value] of [
       ["Cycles (24h)",report.total_cycles],["LLM calls",report.llm_calls],
-      ["Skipped / saved",report.token_saved_cycles],["Demo buys",report.executed_demo_buys],
+      ["Token-saved cycles",report.token_saved_cycles],["Demo buys",report.executed_demo_buys],
       ["Demo sells",report.executed_demo_sells],["Portfolio USDT",report.testnet_portfolio && report.testnet_portfolio.portfolio_value_quote]
     ]) metric(metrics,label,value);
-    text("portfolioReport", `Report generated ${report.generated_at || "—"} · ${report.testnet_portfolio && report.testnet_portfolio.reason ? report.testnet_portfolio.reason : "Portfolio value is an estimate based on available Testnet ticker prices."}`);
+    text("portfolioReport", `Report generated ${report.generated_at || "—"} · ${portfolio.reason || (balanceSummary ? "Balances: " + balanceSummary : "Portfolio balances unavailable.")}`);
   } else {
     text("portfolioReport","No report generated yet. Use Generate Report Now / Refresh.");
   }
@@ -595,8 +1000,13 @@ async function refreshAutopilot() {
   renderAutopilot(await request("/api/autopilot"));
 }
 async function refreshBalances() {
+  renderBalanceSkeleton();
   try { renderBalances(await request("/api/balances")); }
-  catch (error) { text("balanceMessage", error.message); }
+  catch (error) {
+    text("balanceMessage", error.message);
+    $("balances").replaceChildren();
+    $("assetPagination").replaceChildren();
+  }
 }
 async function loadConfig() {
   config = await request("/api/config");
@@ -609,39 +1019,63 @@ async function loadConfig() {
 function updateExecutionControls() {
   const dry = $("dryRunToggle").checked;
   $("confirmToggle").disabled = dry || !config.allow_testnet_execution;
-  $("executeButton").textContent = dry ? "Execute Demo Order (Dry Run)" : "Execute Demo Order (Testnet)";
+  text("executeButtonLabel", dry ? "Execute Demo Order (Dry Run)" : "Execute Demo Order (Testnet)");
   $("executeButton").disabled = !config.execution_available || (!dry && (!config.allow_testnet_execution || !config.use_testnet));
 }
 async function runAnalysis() {
   setStatus("Fetching closed candles and running the agent pipeline…");
-  $("analyzeButton").disabled = true;
+  setButtonLoading($("analyzeButton"), true);
+  text("marketLabel", "Loading market snapshot…");
+  renderMetricSkeleton($("marketMetrics"), 6);
+  let analysisLoaded = false;
   try {
     const data = await request("/api/analyze",{symbol:$("symbol").value,timeframe:$("timeframe").value});
     renderLatest(data);
+    analysisLoaded = true;
     await refreshState();
     await refreshAutopilot();
     await refreshBalances();
     setStatus("Analysis and risk check complete.");
-  } catch (error) { setStatus(error.message,true); }
-  finally { $("analyzeButton").disabled = false; }
+  } catch (error) {
+    if (!analysisLoaded) {
+      text("marketLabel", "Market snapshot unavailable.");
+      $("marketMetrics").replaceChildren();
+    }
+    setStatus(error.message,true);
+  }
+  finally { setButtonLoading($("analyzeButton"), false); }
 }
 async function dryRun() {
   setStatus("Validating approved sizing without submitting an order…");
+  setButtonLoading($("dryRunButton"), true);
   try {
     const result = await request("/api/dry-run",{});
     await refreshState();
     await refreshAutopilot();
     setStatus(`${result.status}: ${(result.reasons || []).join(" ")}`);
   } catch (error) { setStatus(error.message,true); }
+  finally { setButtonLoading($("dryRunButton"), false); }
+}
+function confirmTestnetOrder() {
+  const dialog = $("executionDialog");
+  dialog.showModal();
+  return new Promise(resolve => {
+    dialog.addEventListener("close", () => resolve(dialog.returnValue === "confirm"), {once:true});
+  });
 }
 async function executeFromControl() {
   const dry = $("dryRunToggle").checked;
   const confirm = $("confirmToggle").checked;
-  if (!dry && (!confirm || !window.confirm("Submit this market order to Binance Spot Testnet?"))) {
+  if (!dry && !confirm) {
+    setStatus("Enable explicit Testnet order confirmation before continuing.",true);
+    return;
+  }
+  if (!dry && !await confirmTestnetOrder()) {
     setStatus("Execution cancelled; no order was submitted.");
     return;
   }
   setStatus(dry ? "Running a no-order validation…" : "Submitting the explicitly confirmed Testnet order…");
+  setButtonLoading($("executeButton"), true);
   try {
     const result = await request("/api/execute",{dry_run:dry,confirm:!dry && confirm});
     await refreshState();
@@ -649,16 +1083,58 @@ async function executeFromControl() {
     if (result.status === "EXECUTED") await refreshBalances();
     setStatus(`${result.status}: ${(result.reasons || []).join(" ")}`,result.status === "FAILED");
   } catch (error) { setStatus(error.message,true); }
+  finally {
+    setButtonLoading($("executeButton"), false);
+    updateExecutionControls();
+  }
 }
 async function generateReport() {
-  $("generateReportButton").disabled = true;
+  setButtonLoading($("generateReportButton"), true);
   setStatus("Generating the 24-hour report and refreshing Testnet portfolio…");
   try {
     await request("/api/autopilot/report",{});
     await refreshAutopilot();
     setStatus("Autopilot report generated and refreshed.");
   } catch (error) { setStatus(error.message,true); }
-  finally { $("generateReportButton").disabled = false; }
+  finally { setButtonLoading($("generateReportButton"), false); }
+}
+async function startAutopilot() {
+  if (!config.autopilot_enabled || !config.use_testnet) {
+    setStatus("Enable AUTOPILOT_ENABLED and Binance Testnet mode before starting.",true);
+    return;
+  }
+  const confirmExecution = config.allow_testnet_execution;
+  if (confirmExecution && !window.confirm("Start autonomous BUY/SELL execution on Binance Spot Testnet?")) {
+    setStatus("Autopilot start cancelled.");
+    return;
+  }
+  setButtonLoading($("startAutopilotButton"), true);
+  setStatus("Starting the autopilot worker…");
+  try {
+    const result = await request("/api/autopilot/start",{confirm_execution:confirmExecution});
+    await refreshAutopilot();
+    setStatus(result.message || "Autopilot worker started.");
+  } catch (error) {
+    setStatus(error.message,true);
+  } finally {
+    setButtonLoading($("startAutopilotButton"), false);
+    await refreshAutopilot().catch(() => {});
+  }
+}
+async function stopAutopilot() {
+  if (!window.confirm("Stop the dashboard-managed autopilot worker?")) return;
+  setButtonLoading($("stopAutopilotButton"), true);
+  setStatus("Stopping the autopilot worker…");
+  try {
+    const result = await request("/api/autopilot/stop",{});
+    await refreshAutopilot();
+    setStatus(result.stopped ? "Autopilot worker stopped." : "No dashboard-managed worker was running.");
+  } catch (error) {
+    setStatus(error.message,true);
+  } finally {
+    setButtonLoading($("stopAutopilotButton"), false);
+    await refreshAutopilot().catch(() => {});
+  }
 }
 $("analyzeButton").addEventListener("click",runAnalysis);
 $("dryRunButton").addEventListener("click",dryRun);
@@ -666,6 +1142,16 @@ $("executeButton").addEventListener("click",executeFromControl);
 $("dryRunToggle").addEventListener("change",updateExecutionControls);
 $("confirmToggle").addEventListener("change",updateExecutionControls);
 $("generateReportButton").addEventListener("click",generateReport);
+$("startAutopilotButton").addEventListener("click",startAutopilot);
+$("stopAutopilotButton").addEventListener("click",stopAutopilot);
+$("assetSearch").addEventListener("input",() => {
+  balancePage = 1;
+  renderBalanceList();
+});
+$("assetPageSize").addEventListener("change",() => {
+  balancePage = 1;
+  renderBalanceList();
+});
 loadConfig().catch(error => setStatus(error.message,true));
 refreshBalances();
 refreshState().catch(() => {});

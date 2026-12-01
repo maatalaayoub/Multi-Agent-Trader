@@ -85,7 +85,9 @@ def read_latest_report() -> dict[str, Any] | None:
         raise EventLogError(
             f"Could not read the latest report ({type(error).__name__})."
         ) from None
-    return data if isinstance(data, dict) else None
+    if not isinstance(data, dict):
+        raise EventLogError("Latest autopilot report has an invalid JSON shape.")
+    return data
 
 
 def get_autopilot_status() -> dict[str, Any]:
@@ -239,6 +241,12 @@ def _run_cycle(force: bool) -> dict[str, Any]:
                 "candle_timestamp": snapshot.get("last_closed_timestamp"),
                 "llm_called": True,
                 "llm_call_id": llm_call_id,
+                "token_saved_reason": None,
+                "signal": None,
+                "risk_decision": None,
+                "execution_status": "PENDING",
+                "order_id": None,
+                "balances_snapshot": None,
                 "market_reference": _market_reference(snapshot),
             }
         )
@@ -544,6 +552,8 @@ def _fetch_testnet_portfolio() -> dict[str, Any]:
         value_usdt = None
         if asset == "USDT":
             value_usdt = total_amount
+        elif total_amount <= 0:
+            value_usdt = 0.0
         elif total_amount > 0:
             try:
                 ticker = exchange.fetch_ticker(f"{asset}/USDT")
@@ -650,33 +660,43 @@ def _run_continuously(force_first: bool = False) -> int:
         print("Autopilot is restricted to Binance Spot Testnet.", file=sys.stderr)
         return 2
 
-    last_report = _parse_timestamp(
-        (read_latest_report() or {}).get("generated_at")
-    )
+    try:
+        last_report = _parse_timestamp(
+            (read_latest_report() or {}).get("generated_at")
+        )
+    except EventLogError as error:
+        print(str(error), file=sys.stderr, flush=True)
+        last_report = None
     force_next = force_first
     print(
         f"Autopilot running on Binance Spot Testnet; polling every {LOOP_INTERVAL_SECONDS}s.",
         flush=True,
     )
-    while True:
-        run_cycle(force=force_next)
-        force_next = False
-        now = _utc_now()
-        if last_report is None or now - last_report >= timedelta(
-            minutes=REPORT_INTERVAL_MINUTES
-        ):
-            try:
-                report = build_periodic_report(hours=24)
-                last_report = _parse_timestamp(report.get("generated_at"))
-                print("Periodic autopilot report saved.", flush=True)
-            except Exception as error:
-                print(
-                    f"Periodic report failed ({type(error).__name__}); will retry later.",
-                    file=sys.stderr,
-                    flush=True,
-                )
-                last_report = now
-        time.sleep(LOOP_INTERVAL_SECONDS)
+    try:
+        while True:
+            run_cycle(force=force_next)
+            force_next = False
+            now = _utc_now()
+            if last_report is None or now - last_report >= timedelta(
+                minutes=REPORT_INTERVAL_MINUTES
+            ):
+                try:
+                    report = build_periodic_report(hours=24)
+                    last_report = _parse_timestamp(report.get("generated_at"))
+                    print("Periodic autopilot report saved.", flush=True)
+                except Exception as error:
+                    print(
+                        f"Periodic report failed ({type(error).__name__}); will retry later.",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    last_report = now - timedelta(
+                        minutes=max(0, REPORT_INTERVAL_MINUTES - 5)
+                    )
+            time.sleep(LOOP_INTERVAL_SECONDS)
+    except KeyboardInterrupt:
+        print("Autopilot stopped by user.", flush=True)
+        return 0
 
 
 def main() -> int:
