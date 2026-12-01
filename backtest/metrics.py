@@ -322,6 +322,31 @@ def render_performance_report_markdown(report: Mapping[str, Any]) -> str:
                 f"{coverage.get('missing_records', 0)} missing.",
             ]
         )
+        evaluation = runner.get("evaluation")
+        if isinstance(evaluation, Mapping):
+            warmup = evaluation.get("warmup", {})
+            if not isinstance(warmup, Mapping):
+                raise MetricsInputError(
+                    "Evaluation report metadata has an invalid warm-up range."
+                )
+            lines.extend(
+                [
+                    "",
+                    "## Chronological out-of-sample evaluation",
+                    "",
+                    "- Evaluation UTC close range (inclusive): "
+                    f"`{evaluation.get('evaluation_start_utc', 'unavailable')}` "
+                    f"to `{evaluation.get('evaluation_end_utc', 'unavailable')}`",
+                    f"- Scored candles: {evaluation.get('scored_candle_count', 0)}",
+                    "- Warm-up UTC range: "
+                    f"`{warmup.get('start_candle_open_utc', 'unavailable')}` "
+                    f"to `{warmup.get('end_candle_close_utc', 'unavailable')}`",
+                    f"- Warm-up candles excluded from scoring: "
+                    f"{warmup.get('candle_count', 0)}",
+                    f"- Warm-up purpose: {warmup.get('purpose', 'unavailable')}",
+                    f"- Order: {evaluation.get('chronological_order', 'unavailable')}",
+                ]
+            )
         if isinstance(diagnostics, Mapping):
             decision_events = diagnostics.get("decision_events", {})
             order_events = diagnostics.get("simulated_orders", {})

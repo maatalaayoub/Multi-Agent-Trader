@@ -7,13 +7,19 @@ import json
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime, timedelta, timezone
 from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 
+import pandas as pd
+
 from unit_test_support import isolate_test_environment
 
 isolate_test_environment()
+
+from backtest.data import HistoricalOHLCV, load_ohlcv_csv
+from backtest.replay import replay_market_snapshots
 
 
 class OfflineBacktestRunnerTests(unittest.TestCase):
@@ -76,6 +82,46 @@ class OfflineBacktestRunnerTests(unittest.TestCase):
             json.dumps(records),
             encoding="utf-8",
         )
+
+    def _write_trending_candles(self, path: Path) -> None:
+        start = datetime(2025, 1, 1, tzinfo=timezone.utc)
+        prices = [100.0] * 60
+        prices.extend(100.0 + 3.0 * index for index in range(1, 31))
+        lines = [
+            "symbol,timeframe,timestamp,open,high,low,close,volume"
+        ]
+        for index, close in enumerate(prices):
+            open_price = close
+            lines.append(
+                "BTC/USDT,1h,"
+                f"{(start + timedelta(hours=index)).isoformat().replace('+00:00', 'Z')},"
+                f"{open_price},{close + 2.0},{close - 2.0},{close},1000"
+            )
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    def _evaluation_arguments(
+        self,
+        candles_path: Path,
+        start: str,
+        end: str,
+        output_path: Path,
+    ) -> list[str]:
+        return [
+            "--candles",
+            str(candles_path),
+            "--baseline",
+            "deterministic-technical",
+            "--initial-capital",
+            "1000",
+            "--quote-order-size",
+            "100",
+            "--evaluation-start",
+            start,
+            "--evaluation-end",
+            end,
+            "--output",
+            str(output_path),
+        ]
 
     @staticmethod
     def _import_runner_offline():
@@ -276,6 +322,220 @@ class OfflineBacktestRunnerTests(unittest.TestCase):
             stdout,
         )
         self.assertFalse((self.root / "report.json").exists())
+
+    def test_chronological_evaluation_excludes_warmup_and_uses_causal_boundary(self) -> None:
+        candles_path = self.root / "trend.csv"
+        self._write_trending_candles(candles_path)
+        history = load_ohlcv_csv(candles_path)
+        snapshots = list(replay_market_snapshots(history))
+        bullish_cross = next(
+            index
+            for index in range(1, len(snapshots))
+            if snapshots[index - 1]["ready"]
+            and snapshots[index]["ready"]
+            and snapshots[index - 1]["indicators"]["EMA_20"]
+            <= snapshots[index - 1]["indicators"]["EMA_50"]
+            and snapshots[index]["indicators"]["EMA_20"]
+            > snapshots[index]["indicators"]["EMA_50"]
+        )
+        end_index = bullish_cross + 5
+        start = snapshots[bullish_cross]["decision_timestamp"]
+        end = snapshots[end_index]["decision_timestamp"]
+
+        altered_candles = history.candles.copy()
+        altered_candles.loc[end_index + 1 :, ["open", "high", "low", "close"]] = [
+            180.0,
+            182.0,
+            178.0,
+            180.0,
+        ]
+        altered_history = HistoricalOHLCV(
+            symbol=history.symbol,
+            timeframe=history.timeframe,
+            candles=altered_candles,
+            gaps=(),
+        )
+        altered_snapshots = list(replay_market_snapshots(altered_history))
+        self.assertEqual(
+            snapshots[bullish_cross]["indicators"],
+            altered_snapshots[bullish_cross]["indicators"],
+        )
+        self.assertEqual(
+            snapshots[bullish_cross]["last_close_price"],
+            altered_snapshots[bullish_cross]["last_close_price"],
+        )
+
+        output_path = self.root / "chronological-evaluation.json"
+        captured: dict[str, object] = {}
+        original_run = self.runner.SimulatedSpotBroker.run
+
+        def capture_run(broker, simulation_data, provider):
+            result = original_run(broker, simulation_data, provider)
+            captured["simulation_data"] = simulation_data
+            captured["result"] = result
+            return result
+
+        with patch.object(
+            self.runner.SimulatedSpotBroker,
+            "run",
+            new=capture_run,
+        ):
+            code, _, stderr = self._invoke(
+                self._evaluation_arguments(
+                    candles_path,
+                    start,
+                    end,
+                    output_path,
+                )
+            )
+
+        self.assertEqual(code, 0, stderr)
+        simulation_result = captured["result"]
+        simulation_data = captured["simulation_data"]
+        self.assertEqual(
+            len(simulation_data.candles),
+            end_index + 1,
+        )
+        decision_events = [
+            event
+            for event in simulation_result["events"]
+            if event["event_type"] == "DECISION"
+        ]
+        order_events = [
+            event
+            for event in simulation_result["events"]
+            if event["event_type"] == "SIMULATED_FILL"
+        ]
+        self.assertTrue(decision_events)
+        self.assertEqual(decision_events[0]["decision_timestamp"], start)
+        self.assertTrue(all(event["decision_timestamp"] >= start for event in decision_events))
+        self.assertTrue(
+            all(
+                event["bar_open_timestamp"]
+                in {
+                    snapshot["candle_open_timestamp"]
+                    for snapshot in snapshots[bullish_cross : end_index + 1]
+                }
+                for event in order_events
+            )
+        )
+        self.assertGreaterEqual(
+            sum(event["signal"] == "BUY" for event in decision_events),
+            1,
+        )
+
+        report = json.loads(output_path.read_text(encoding="utf-8"))
+        evaluation = report["metadata"]["runner"]["evaluation"]
+        scored_count = end_index - bullish_cross + 1
+        self.assertEqual(evaluation["evaluation_start_utc"], start)
+        self.assertEqual(evaluation["evaluation_end_utc"], end)
+        self.assertEqual(evaluation["scored_candle_count"], scored_count)
+        self.assertEqual(
+            evaluation["warmup"]["candle_count"],
+            bullish_cross,
+        )
+        self.assertEqual(
+            evaluation["warmup"]["end_candle_close_utc"],
+            snapshots[bullish_cross - 1]["decision_timestamp"],
+        )
+        self.assertEqual(
+            report["metadata"]["data_period"]["candle_count"],
+            scored_count,
+        )
+        self.assertEqual(
+            report["metadata"]["data_period"]["start_candle_open"],
+            snapshots[bullish_cross]["candle_open_timestamp"],
+        )
+        self.assertEqual(
+            report["metadata"]["runner"]["execution_diagnostics"][
+                "decision_events"
+            ]["total"],
+            scored_count,
+        )
+        self.assertAlmostEqual(
+            report["metrics"]["total_fees_quote"],
+            sum(event["fee_quote"] for event in order_events),
+        )
+        self.assertAlmostEqual(
+            report["metrics"]["turnover_quote"],
+            sum(event["gross_quote"] for event in order_events),
+        )
+        markdown = output_path.with_suffix(".md").read_text(encoding="utf-8")
+        self.assertIn("Chronological out-of-sample evaluation", markdown)
+        self.assertIn(start, markdown)
+        self.assertIn(end, markdown)
+        self.assertIn("indicator context only", markdown)
+
+    def test_evaluation_ranges_fail_closed_for_invalid_reversed_short_and_unwarmed_dates(self) -> None:
+        candles_path = self.root / "trend-validation.csv"
+        self._write_trending_candles(candles_path)
+        history = load_ohlcv_csv(candles_path)
+        snapshots = list(replay_market_snapshots(history))
+        ready_index = next(
+            index
+            for index in range(1, len(snapshots))
+            if snapshots[index - 1]["ready"] and snapshots[index]["ready"]
+        )
+        valid_start = snapshots[ready_index]["decision_timestamp"]
+        valid_end = snapshots[ready_index + 2]["decision_timestamp"]
+        early_start = snapshots[3]["decision_timestamp"]
+        early_end = snapshots[5]["decision_timestamp"]
+        cases = (
+            ("not-a-timestamp", valid_end, "ISO-8601"),
+            (
+                "2025-01-03T00:00:00+01:00",
+                valid_end,
+                "explicit UTC timezone",
+            ),
+            (valid_end, valid_start, "not be later"),
+            (valid_start, valid_start, "at least two scored candles"),
+            (early_start, early_end, "Insufficient indicator warm-up"),
+        )
+        for index, (start, end, message) in enumerate(cases):
+            with self.subTest(message=message):
+                output_path = self.root / f"invalid-evaluation-{index}.json"
+                code, _, stderr = self._invoke(
+                    self._evaluation_arguments(
+                        candles_path,
+                        start,
+                        end,
+                        output_path,
+                    )
+                    + ["--validate-only"]
+                )
+                self.assertEqual(code, 2)
+                self.assertIn(message, stderr)
+                self.assertFalse(output_path.exists())
+
+    def test_evaluation_options_require_both_boundaries_and_baseline_mode(self) -> None:
+        output_path = self.root / "invalid-mode.json"
+        baseline_args = [
+            "--candles",
+            str(self.candles_path),
+            "--baseline",
+            "deterministic-technical",
+            "--initial-capital",
+            "1000",
+            "--quote-order-size",
+            "100",
+            "--evaluation-start",
+            "2025-01-01T01:00:00Z",
+            "--validate-only",
+        ]
+        code, _, stderr = self._invoke(baseline_args)
+        self.assertEqual(code, 2)
+        self.assertIn("must be provided together", stderr)
+
+        decision_args = self._arguments(output_path) + [
+            "--evaluation-start",
+            "2025-01-01T01:00:00Z",
+            "--evaluation-end",
+            "2025-01-01T03:00:00Z",
+            "--validate-only",
+        ]
+        code, _, stderr = self._invoke(decision_args)
+        self.assertEqual(code, 2)
+        self.assertIn("supported only with --baseline", stderr)
 
     def test_missing_decisions_are_reported_as_fail_closed_holds(self) -> None:
         self._write_decisions([])

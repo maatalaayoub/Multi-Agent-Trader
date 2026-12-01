@@ -24,6 +24,7 @@ set /p choice="Select an option: "
 
 if "%choice%"=="1" (
     ".venv\Scripts\python.exe" dashboard_app.py
+    pause
     goto menu
 )
 if "%choice%"=="2" (
@@ -33,6 +34,7 @@ if "%choice%"=="2" (
 )
 if "%choice%"=="3" (
     ".venv\Scripts\python.exe" autopilot.py
+    pause
     goto menu
 )
 if "%choice%"=="4" (

@@ -17,7 +17,7 @@ from .baselines import (
     BaselineInputError,
     DeterministicTechnicalBaselineProvider,
 )
-from .data import HistoricalDataError, load_ohlcv_csv
+from .data import HistoricalDataError, HistoricalOHLCV, load_ohlcv_csv
 from .decisions import DecisionValidationError, TimestampedDecisionProvider
 from .metrics import (
     MetricsInputError,
@@ -77,6 +77,20 @@ def main(argv: list[str] | None = None) -> int:
         help="Explicit quote notional for each BUY signal.",
     )
     parser.add_argument(
+        "--evaluation-start",
+        help=(
+            "Optional inclusive UTC candle-close boundary for chronological "
+            "baseline evaluation; requires --evaluation-end."
+        ),
+    )
+    parser.add_argument(
+        "--evaluation-end",
+        help=(
+            "Optional inclusive UTC candle-close boundary; requires "
+            "--evaluation-start."
+        ),
+    )
+    parser.add_argument(
         "--output",
         help="Output JSON report path; a sibling Markdown report is also written.",
     )
@@ -104,12 +118,38 @@ def main(argv: list[str] | None = None) -> int:
         historical_data = load_ohlcv_csv(candle_path)
         snapshots = list(replay_market_snapshots(historical_data))
         baseline_mode = args.baseline == BASELINE_ID
+        evaluation_window = None
+        if args.evaluation_start is not None or args.evaluation_end is not None:
+            if args.evaluation_start is None or args.evaluation_end is None:
+                raise RunnerInputError(
+                    "--evaluation-start and --evaluation-end must be provided together."
+                )
+            if not baseline_mode:
+                raise RunnerInputError(
+                    "Evaluation ranges are supported only with --baseline "
+                    f"{BASELINE_ID}."
+                )
+            evaluation_window = _evaluation_window(
+                historical_data,
+                snapshots,
+                args.evaluation_start,
+                args.evaluation_end,
+            )
         if baseline_mode:
             decisions = None
             provider = DeterministicTechnicalBaselineProvider(
                 symbol=historical_data.symbol,
                 timeframe=historical_data.timeframe,
+                evaluation_start=(
+                    evaluation_window["start_utc"]
+                    if evaluation_window is not None
+                    else None
+                ),
             )
+            if evaluation_window is not None:
+                provider.seed_previous_snapshot(
+                    snapshots[evaluation_window["start_index"] - 1]
+                )
             matched_timestamps = set()
         elif decision_path is not None:
             decisions = _load_decision_records(decision_path)
@@ -146,15 +186,26 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.validate_only:
             decision_description = (
-                f"online {BASELINE_ID} provider for {len(snapshots)} replay timestamps"
+                (
+                    f"online {BASELINE_ID} provider for "
+                    f"{evaluation_window['scored_candle_count']} scored candles "
+                    f"with {evaluation_window['warmup_candle_count']} warm-up candles"
+                    if evaluation_window is not None
+                    else f"online {BASELINE_ID} provider for {len(snapshots)} replay timestamps"
+                )
                 if baseline_mode
                 else f"{len(decisions)} supplied decisions"
+            )
+            timestamp_count = (
+                evaluation_window["scored_candle_count"]
+                if evaluation_window is not None
+                else len(snapshots)
             )
             print(
                 "Validation OK: "
                 f"{len(historical_data.candles)} candles, "
                 f"{decision_description}, "
-                f"{0 if baseline_mode else len(snapshots) - len(matched_timestamps)} "
+                f"{0 if baseline_mode else timestamp_count - len(matched_timestamps)} "
                 "missing decisions "
                 "(missing decisions use HOLD)."
             )
@@ -163,11 +214,26 @@ def main(argv: list[str] | None = None) -> int:
         if output_paths is None:
             raise RunnerInputError("An output JSON path is required.")
 
+        simulation_data = (
+            evaluation_window["simulation_data"]
+            if evaluation_window is not None
+            else historical_data
+        )
+        report_data = (
+            evaluation_window["scored_data"]
+            if evaluation_window is not None
+            else historical_data
+        )
         simulation_result = SimulatedSpotBroker(config).run(
-            historical_data,
+            simulation_data,
             provider,
         )
-        report = build_performance_report(simulation_result, historical_data)
+        if evaluation_window is not None:
+            simulation_result = _scored_simulation_result(
+                simulation_result,
+                evaluation_window,
+            )
+        report = build_performance_report(simulation_result, report_data)
         execution_diagnostics = _execution_diagnostics(
             simulation_result["events"]
         )
@@ -176,7 +242,17 @@ def main(argv: list[str] | None = None) -> int:
         missing_count = (
             0
             if baseline_mode
-            else len(snapshots) - len(matched_timestamps)
+            else (
+                evaluation_window["scored_candle_count"]
+                if evaluation_window is not None
+                else len(snapshots)
+            )
+            - len(matched_timestamps)
+        )
+        scored_timestamp_count = (
+            evaluation_window["scored_candle_count"]
+            if evaluation_window is not None
+            else len(snapshots)
         )
         report["metadata"]["runner"] = {
             "input_files": {
@@ -196,7 +272,7 @@ def main(argv: list[str] | None = None) -> int:
                 else "User-supplied local records; origin is unspecified."
             ),
             "decision_coverage": {
-                "replay_timestamps": len(snapshots),
+                "replay_timestamps": scored_timestamp_count,
                 "supplied_records": supplied_decision_count,
                 "generated_records": (
                     decision_event_count if baseline_mode else 0
@@ -210,6 +286,10 @@ def main(argv: list[str] | None = None) -> int:
             },
             "execution_diagnostics": execution_diagnostics,
         }
+        if evaluation_window is not None:
+            report["metadata"]["runner"]["evaluation"] = (
+                evaluation_window["metadata"]
+            )
         if baseline_mode:
             report["metadata"]["runner"]["baseline"] = BASELINE_METADATA
         report["warnings"] = [
@@ -222,6 +302,12 @@ def main(argv: list[str] | None = None) -> int:
             "Approximate historical OHLCV results do not establish future profitability.",
             "Decision events are not fills; diagnostics report simulated order outcomes separately.",
         ]
+        if evaluation_window is not None:
+            report["warnings"].append(
+                "This is a chronological holdout evaluation of the fixed "
+                "deterministic benchmark; earlier candles are warm-up context "
+                "only, and results do not establish future profitability."
+            )
         if missing_count:
             report["warnings"].append(
                 f"{missing_count} replay timestamp(s) had no supplied decision and were treated as HOLD."
@@ -255,6 +341,157 @@ def main(argv: list[str] | None = None) -> int:
     ) as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
+
+
+def _evaluation_window(
+    historical_data: HistoricalOHLCV,
+    snapshots: list[Mapping[str, Any]],
+    raw_start: str,
+    raw_end: str,
+) -> dict[str, Any]:
+    start_utc = _parse_evaluation_timestamp(raw_start, "evaluation start")
+    end_utc = _parse_evaluation_timestamp(raw_end, "evaluation end")
+    if start_utc > end_utc:
+        raise RunnerInputError(
+            "Evaluation start must not be later than evaluation end."
+        )
+
+    start_text = _format_evaluation_timestamp(start_utc)
+    end_text = _format_evaluation_timestamp(end_utc)
+    snapshot_indices = {
+        snapshot["decision_timestamp"]: index
+        for index, snapshot in enumerate(snapshots)
+    }
+    if start_text not in snapshot_indices:
+        raise RunnerInputError(
+            "Evaluation start must match a UTC candle-close timestamp in the dataset."
+        )
+    if end_text not in snapshot_indices:
+        raise RunnerInputError(
+            "Evaluation end must match a UTC candle-close timestamp in the dataset."
+        )
+    start_index = snapshot_indices[start_text]
+    end_index = snapshot_indices[end_text]
+    if end_index <= start_index:
+        raise RunnerInputError(
+            "Evaluation range must include at least two scored candles."
+        )
+    if start_index == 0 or snapshots[start_index - 1].get("ready") is not True:
+        raise RunnerInputError(
+            "Insufficient indicator warm-up: the candle immediately before "
+            "evaluation start must have ready indicators."
+        )
+    if snapshots[start_index].get("ready") is not True:
+        raise RunnerInputError(
+            "Evaluation start snapshot is not ready; choose a later range with "
+            "sufficient prior candles."
+        )
+
+    candles = historical_data.candles
+    warmup_count = start_index
+    warmup = {
+        "start_candle_open_utc": snapshots[0]["candle_open_timestamp"],
+        "end_candle_close_utc": snapshots[start_index - 1][
+            "decision_timestamp"
+        ],
+        "candle_count": warmup_count,
+        "purpose": "indicator context only; no baseline decisions or simulated orders",
+    }
+    selected_candles = candles.iloc[start_index : end_index + 1].copy()
+    simulation_candles = candles.iloc[: end_index + 1].copy()
+    scored_data = HistoricalOHLCV(
+        symbol=historical_data.symbol,
+        timeframe=historical_data.timeframe,
+        candles=selected_candles,
+        gaps=(),
+    )
+    simulation_data = HistoricalOHLCV(
+        symbol=historical_data.symbol,
+        timeframe=historical_data.timeframe,
+        candles=simulation_candles,
+        gaps=(),
+    )
+    return {
+        "start_utc": start_text,
+        "end_utc": end_text,
+        "start_index": start_index,
+        "end_index": end_index,
+        "scored_candle_count": end_index - start_index + 1,
+        "warmup_candle_count": warmup_count,
+        "scored_decision_timestamps": {
+            snapshot["decision_timestamp"]
+            for snapshot in snapshots[start_index : end_index + 1]
+        },
+        "scored_candle_open_timestamps": {
+            snapshot["candle_open_timestamp"]
+            for snapshot in snapshots[start_index : end_index + 1]
+        },
+        "scored_data": scored_data,
+        "simulation_data": simulation_data,
+        "metadata": {
+            "mode": "chronological_out_of_sample",
+            "evaluation_start_utc": start_text,
+            "evaluation_end_utc": end_text,
+            "evaluation_boundary_semantics": (
+                "inclusive UTC candle-close timestamps; baseline decisions "
+                "and metrics are restricted to this range"
+            ),
+            "scored_candle_count": end_index - start_index + 1,
+            "warmup": warmup,
+            "chronological_order": "preserved; no shuffling",
+        },
+    }
+
+
+def _scored_simulation_result(
+    simulation_result: Mapping[str, Any],
+    evaluation_window: Mapping[str, Any],
+) -> dict[str, Any]:
+    result = dict(simulation_result)
+    decisions = evaluation_window["scored_decision_timestamps"]
+    candle_opens = evaluation_window["scored_candle_open_timestamps"]
+    result["equity_curve"] = [
+        point
+        for point in simulation_result["equity_curve"]
+        if point.get("decision_timestamp") in decisions
+    ]
+    result["events"] = [
+        event
+        for event in simulation_result["events"]
+        if (
+            event.get("event_type") == "DECISION"
+            and event.get("decision_timestamp") in decisions
+        )
+        or (
+            event.get("event_type") == "SIMULATED_FILL"
+            and event.get("bar_open_timestamp") in candle_opens
+        )
+    ]
+    if len(result["equity_curve"]) != evaluation_window["scored_candle_count"]:
+        raise RunnerInputError(
+            "Simulator output does not align with the selected evaluation range."
+        )
+    return result
+
+
+def _parse_evaluation_timestamp(value: str, label: str) -> datetime:
+    if not isinstance(value, str) or not value:
+        raise RunnerInputError(
+            f"{label} must be an explicit UTC ISO-8601 candle-close timestamp."
+        )
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as error:
+        raise RunnerInputError(
+            f"{label} must be an explicit UTC ISO-8601 candle-close timestamp."
+        ) from error
+    if parsed.tzinfo is None or parsed.utcoffset() != timedelta(0):
+        raise RunnerInputError(f"{label} must use an explicit UTC timezone.")
+    return parsed.astimezone(timezone.utc)
+
+
+def _format_evaluation_timestamp(value: datetime) -> str:
+    return value.isoformat().replace("+00:00", "Z")
 
 
 def _execution_diagnostics(events: list[Mapping[str, Any]]) -> dict[str, Any]:

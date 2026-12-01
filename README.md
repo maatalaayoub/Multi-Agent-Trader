@@ -396,6 +396,43 @@ the benchmark as separate from the current LLM analyst. They do not establish
 future profitability. This is an offline approximate simulation, not
 real-money readiness.
 
+### Chronological baseline holdout evaluation
+
+For a chronological out-of-sample evaluation of the fixed deterministic
+benchmark, pass both `--evaluation-start` and `--evaluation-end` with explicit
+UTC candle-close timestamps. These options are available only with
+`--baseline deterministic-technical`; the boundaries must exactly match
+available replay close timestamps and be in chronological order. At least two
+evaluation candles are required, and the immediately preceding candle must
+have ready indicators. Invalid, too-short, or insufficiently warmed ranges fail
+instead of being shifted automatically.
+
+Candles before the inclusive evaluation start are used only to warm indicators
+and seed the previous close needed to evaluate a crossover at the boundary.
+The simulator makes no baseline decisions or trades before that boundary and
+stops at the inclusive evaluation end. Only evaluation candles, decisions,
+fills, and equity marks are reported/scored. Earlier warm-up rows and the exact
+evaluation range are shown separately in both report formats. Rows remain
+strictly chronological; no shuffling occurs. Baseline rules, risk levels, and
+simulation cost/liquidity parameters are unchanged. This evaluates only the
+fixed deterministic benchmark, not the current LLM analyst; a chronological
+holdout is not proof of future profitability.
+
+For example, the following command describes a six-month holdout ending at
+the latest fully closed candle in the currently downloaded local dataset. It
+is an example only and has not been run:
+
+```powershell
+.\.venv\Scripts\python.exe -m backtest.run `
+  --candles .\data\btc-usdt-1h.csv `
+  --baseline deterministic-technical `
+  --initial-capital 1000 `
+  --quote-order-size 50 `
+  --evaluation-start 2026-06-01T15:00:00Z `
+  --evaluation-end 2026-12-01T15:00:00Z `
+  --output .\reports\btc-1h-holdout-2026-06-01_2026-12-01\holdout.json
+```
+
 These are deterministic summaries of approximate OHLCV fills, not exchange
 execution guarantees. OHLCV cannot reveal intrabar price paths or order-book
 liquidity. Metrics and baselines do not establish future profitability or

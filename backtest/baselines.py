@@ -2,6 +2,7 @@
 
 import math
 from collections.abc import Mapping
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 
@@ -64,15 +65,54 @@ class BaselineInputError(ValueError):
 class DeterministicTechnicalBaselineProvider:
     """Make one baseline decision using the current snapshot and broker state."""
 
-    def __init__(self, *, symbol: str, timeframe: str) -> None:
+    def __init__(
+        self,
+        *,
+        symbol: str,
+        timeframe: str,
+        evaluation_start: str | None = None,
+    ) -> None:
         if not isinstance(symbol, str) or not symbol.strip():
             raise BaselineInputError("baseline symbol must be non-empty text.")
         if not isinstance(timeframe, str) or not timeframe.strip():
             raise BaselineInputError("baseline timeframe must be non-empty text.")
         self.symbol = symbol
         self.timeframe = timeframe
+        self.evaluation_start = (
+            _utc_close_timestamp(evaluation_start)
+            if evaluation_start is not None
+            else None
+        )
         self._previous_values: tuple[float, float] | None = None
         self._exit_requested = False
+
+    def seed_previous_snapshot(self, snapshot: Mapping[str, Any]) -> None:
+        """Seed the indicator state from the final ready warm-up close."""
+        if self.evaluation_start is None:
+            raise BaselineInputError(
+                "A warm-up snapshot can only seed an evaluation-mode provider."
+            )
+        if not isinstance(snapshot, Mapping):
+            raise BaselineInputError("Warm-up snapshot must be an object.")
+        if snapshot.get("symbol") != self.symbol or snapshot.get(
+            "timeframe"
+        ) != self.timeframe:
+            raise BaselineInputError(
+                "Warm-up snapshot identity does not match the baseline provider."
+            )
+        timestamp = snapshot.get("decision_timestamp")
+        if not isinstance(timestamp, str) or _utc_close_timestamp(timestamp) >= self.evaluation_start:
+            raise BaselineInputError(
+                "Warm-up snapshot must precede the evaluation start."
+            )
+        values = _ready_values(snapshot)
+        if values is None:
+            raise BaselineInputError(
+                "The preceding warm-up snapshot is not ready for baseline evaluation."
+            )
+        if self._previous_values is not None:
+            raise BaselineInputError("Warm-up snapshot has already been seeded.")
+        self._previous_values = (values[0], values[1])
 
     def decision_for(
         self,
@@ -118,7 +158,11 @@ class DeterministicTechnicalBaselineProvider:
 
         signal = "HOLD"
         risk_levels = None
-        if pending_exit:
+        if self.evaluation_start is not None and _utc_close_timestamp(
+            timestamp
+        ) < self.evaluation_start:
+            self._exit_requested = False
+        elif pending_exit:
             signal = "HOLD"
         elif inventory > 0.0:
             if cross_down:
@@ -209,3 +253,21 @@ def _buy_risk_levels(
         "stop_loss": stop_loss,
         "take_profit": take_profit,
     }
+
+
+def _utc_close_timestamp(value: str) -> str:
+    if not isinstance(value, str) or not value:
+        raise BaselineInputError(
+            "Evaluation timestamps must be ISO-8601 UTC close timestamps."
+        )
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as error:
+        raise BaselineInputError(
+            "Evaluation timestamps must be ISO-8601 UTC close timestamps."
+        ) from error
+    if parsed.tzinfo is None or parsed.utcoffset() != timedelta(0):
+        raise BaselineInputError(
+            "Evaluation timestamps must use an explicit UTC timezone."
+        )
+    return parsed.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")

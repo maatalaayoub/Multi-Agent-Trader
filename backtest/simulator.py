@@ -259,6 +259,14 @@ class SimulatedSpotBroker:
                 snapshot["decision_timestamp"],
             )
 
+            if (
+                type(decision_provider) is DeterministicTechnicalBaselineProvider
+                and decision_provider.evaluation_start is not None
+                and snapshot["decision_timestamp"]
+                < decision_provider.evaluation_start
+            ):
+                continue
+
             position = self._positions.get(historical_data.symbol)
             protective_exit_closed_this_bar = any(
                 event.get("event_type") == "SIMULATED_FILL"
