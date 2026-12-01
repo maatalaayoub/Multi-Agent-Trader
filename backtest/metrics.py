@@ -175,11 +175,9 @@ def build_performance_report(
             },
         },
         "ending_state": {
-            "quote_cash": _finite_number(
-                simulation_result.get("quote_cash"), "quote_cash"
-            ),
-            "base_inventory": dict(simulation_result["base_inventory"]),
-            "open_positions": dict(simulation_result["open_positions"]),
+            "quote_cash": context["quote_cash"],
+            "base_inventory": context["base_inventory"],
+            "open_positions": context["open_positions"],
             "final_marked_equity": strategy_metrics["final_equity_quote"],
         },
     }
@@ -365,10 +363,20 @@ def _validate_inputs(
     sample_points = []
     start_timestamp = None
     previous_timestamp = None
+    previous_open_timestamp = None
+    previous_curve_fees = 0.0
     for index, ((_, row), raw_point) in enumerate(zip(candles.iterrows(), curve)):
         if not isinstance(raw_point, Mapping):
             raise MetricsInputError(f"Equity curve point {index} must be a mapping.")
         open_timestamp = _parse_timestamp(row["timestamp"], f"candle {index} timestamp")
+        if (
+            previous_open_timestamp is not None
+            and open_timestamp - previous_open_timestamp != interval
+        ):
+            raise MetricsInputError(
+                "Historical candles must be contiguous for annualized metrics."
+            )
+        previous_open_timestamp = open_timestamp
         expected_close_timestamp = open_timestamp + interval
         if start_timestamp is None:
             start_timestamp = open_timestamp
@@ -393,6 +401,14 @@ def _validate_inputs(
         equity = _finite_number(
             raw_point.get("marked_equity"), "equity curve marked_equity", minimum=0.0
         )
+        point_fees = _finite_number(
+            raw_point.get("fees_paid"), "equity curve fees_paid", minimum=0.0
+        )
+        _finite_number(raw_point.get("realized_pnl"), "equity curve realized_pnl")
+        _finite_number(raw_point.get("unrealized_pnl"), "equity curve unrealized_pnl")
+        if point_fees < previous_curve_fees:
+            raise MetricsInputError("Cumulative equity-curve fees cannot decrease.")
+        previous_curve_fees = point_fees
         quote_cash = _finite_number(
             raw_point.get("quote_cash"), "equity curve quote_cash", minimum=0.0
         )
@@ -450,6 +466,53 @@ def _validate_inputs(
         abs_tol=1e-8,
     ):
         raise MetricsInputError("marked_equity does not match the final equity sample.")
+    quote_cash = _finite_number(
+        simulation_result.get("quote_cash"), "quote_cash", minimum=0.0
+    )
+    if not math.isclose(
+        quote_cash,
+        sample_points[-1]["quote_cash"],
+        rel_tol=1e-9,
+        abs_tol=1e-8,
+    ):
+        raise MetricsInputError("quote_cash does not match the final equity sample.")
+    reported_inventory = simulation_result.get("base_inventory")
+    open_positions = simulation_result.get("open_positions")
+    if not isinstance(reported_inventory, Mapping):
+        raise MetricsInputError("base_inventory must be a mapping.")
+    if not isinstance(open_positions, Mapping):
+        raise MetricsInputError("open_positions must be a mapping.")
+    final_quantity = _finite_number(
+        reported_inventory.get(historical_data.symbol, 0.0),
+        "base_inventory",
+        minimum=0.0,
+    )
+    if any(
+        _finite_number(value, "base_inventory", minimum=0.0) > 0
+        for symbol, value in reported_inventory.items()
+        if symbol != historical_data.symbol
+    ):
+        raise MetricsInputError(
+            "A one-symbol simulation report cannot include other-symbol inventory."
+        )
+    curve_final_quantity = sample_points[-1]["base_inventory"].get(
+        historical_data.symbol, 0.0
+    )
+    if not math.isclose(final_quantity, curve_final_quantity, rel_tol=1e-9, abs_tol=1e-12):
+        raise MetricsInputError(
+            "base_inventory does not match the final equity sample."
+        )
+    if bool(final_quantity > 0) != bool(open_positions):
+        raise MetricsInputError("open_positions does not match ending inventory.")
+    final_curve_point = curve[-1]
+    for field in ("realized_pnl", "unrealized_pnl"):
+        if not math.isclose(
+            _finite_number(simulation_result.get(field), field),
+            _finite_number(final_curve_point.get(field), f"equity curve {field}"),
+            rel_tol=1e-9,
+            abs_tol=1e-8,
+        ):
+            raise MetricsInputError(f"{field} does not match the final equity sample.")
 
     events = simulation_result.get("events")
     if not isinstance(events, Sequence) or isinstance(events, (str, bytes)):
@@ -471,6 +534,9 @@ def _validate_inputs(
         "assumptions": assumptions,
         "events": events,
         "total_fees": reported_fees,
+        "quote_cash": quote_cash,
+        "base_inventory": dict(reported_inventory),
+        "open_positions": dict(open_positions),
         "turnover_quote": turnover_quote,
         "sample_points": sample_points,
         "start_timestamp": start_timestamp,
@@ -568,6 +634,20 @@ def _completed_trade_pnls(
                 raise MetricsInputError(
                     "Simulator events contain an additional BUY while a position is open."
                 )
+            reported_inventory = event.get("base_inventory_after")
+            if reported_inventory is not None and not math.isclose(
+                _finite_number(
+                    reported_inventory,
+                    "event base_inventory_after",
+                    minimum=0.0,
+                ),
+                fill_quantity,
+                rel_tol=1e-9,
+                abs_tol=1e-12,
+            ):
+                raise MetricsInputError(
+                    f"Simulator event {index} inventory does not reconcile to its BUY fill."
+                )
             quantity = fill_quantity
             cost_basis = gross + fee
             open_trade_pnl = 0.0
@@ -588,13 +668,22 @@ def _completed_trade_pnls(
             quantity -= filled
             cost_basis -= allocated_cost
             reported_inventory = event.get("base_inventory_after")
-            closed = quantity <= 1e-12
             if reported_inventory is not None:
-                closed = closed or _finite_number(
+                reported_inventory = _finite_number(
                     reported_inventory,
                     "event base_inventory_after",
                     minimum=0.0,
-                ) <= 1e-12
+                )
+                if not math.isclose(
+                    reported_inventory,
+                    quantity,
+                    rel_tol=1e-9,
+                    abs_tol=1e-12,
+                ):
+                    raise MetricsInputError(
+                        f"Simulator event {index} inventory does not reconcile to its SELL fill."
+                    )
+            closed = quantity <= 1e-12
             if closed:
                 completed.append(open_trade_pnl)
                 quantity = 0.0
@@ -686,11 +775,7 @@ def _calculate_metrics(
     win_rate = len(wins) / trade_count * 100 if trade_count else None
     average_win = sum(wins) / len(wins) if wins else None
     average_loss = sum(losses) / len(losses) if losses else None
-    profit_factor = (
-        sum(wins) / abs(sum(losses))
-        if wins and losses
-        else None
-    )
+    profit_factor = sum(wins) / abs(sum(losses)) if losses else None
     if not trade_count:
         unavailable["win_rate_pct"] = "No completed trades."
     if not wins:

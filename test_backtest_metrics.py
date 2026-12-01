@@ -2,7 +2,6 @@
 
 import json
 import math
-import socket
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -15,8 +14,8 @@ from unit_test_support import isolate_test_environment
 
 isolate_test_environment()
 
-from backtest.data import HistoricalOHLCV
-from backtest.metrics import (
+from backtest import (
+    HistoricalOHLCV,
     MetricsInputError,
     build_performance_report,
     render_performance_report_markdown,
@@ -96,11 +95,12 @@ def _fill(
     gross: float,
     fee: float,
     inventory_after: float,
+    status: str = "FILLED",
 ) -> dict[str, object]:
     return {
         "event_type": "SIMULATED_FILL",
         "reason": reason,
-        "status": "FILLED" if inventory_after == 0 else "PARTIAL",
+        "status": status,
         "symbol": SYMBOL,
         "decision_timestamp": (START + timedelta(hours=hour)).isoformat().replace(
             "+00:00", "Z"
@@ -196,6 +196,7 @@ def _simulator_result(history: HistoricalOHLCV | None = None) -> dict[str, objec
             gross=220,
             fee=2.2,
             inventory_after=3,
+            status="PARTIAL",
         ),
         _fill(
             "SELL_SIGNAL",
@@ -341,6 +342,92 @@ class PerformanceMetricsTests(unittest.TestCase):
         self.assertIsNone(metrics["average_loss_quote"])
         self.assertIsNone(metrics["profit_factor"])
         self.assertIn("No completed trades", metrics["unavailable_reasons"]["win_rate_pct"])
+
+    def test_profit_factor_is_zero_when_completed_trades_only_lose(self) -> None:
+        history = _history(3)
+        history.candles.loc[2, ["open", "high", "low", "close"]] = [
+            90.0,
+            120.0,
+            90.0,
+            120.0,
+        ]
+        result = {
+            "symbol": SYMBOL,
+            "timeframe": TIMEFRAME,
+            "base_currency": "BTC",
+            "quote_currency": "USDT",
+            "initial_capital": 1_000.0,
+            "final_mark_price": 120.0,
+            "assumptions": {
+                "quote_order_size": 100.0,
+                "taker_fee_rate": 0.01,
+                "spread_bps": 0.0,
+                "slippage_bps": 0.0,
+                "max_participation_fraction": 0.1,
+            },
+            "quote_cash": 976.2,
+            "base_inventory": {},
+            "open_positions": {},
+            "fees_paid": 3.8,
+            "realized_pnl": -23.8,
+            "unrealized_pnl": 0.0,
+            "marked_equity": 976.2,
+            "equity_curve": [
+                _point(
+                    1,
+                    mark=100,
+                    cash=1_000,
+                    inventory=0,
+                    equity=1_000,
+                    fees=0,
+                    realized=0,
+                    unrealized=0,
+                ),
+                _point(
+                    2,
+                    mark=120,
+                    cash=798,
+                    inventory=2,
+                    equity=1_038,
+                    fees=2,
+                    realized=0,
+                    unrealized=-2,
+                ),
+                _point(
+                    3,
+                    mark=120,
+                    cash=976.2,
+                    inventory=0,
+                    equity=976.2,
+                    fees=3.8,
+                    realized=-23.8,
+                    unrealized=0,
+                ),
+            ],
+            "events": [
+                _fill(
+                    "BUY_SIGNAL",
+                    hour=1,
+                    quantity=2,
+                    gross=200,
+                    fee=2,
+                    inventory_after=2,
+                ),
+                _fill(
+                    "SELL_SIGNAL",
+                    hour=2,
+                    quantity=2,
+                    gross=180,
+                    fee=1.8,
+                    inventory_after=0,
+                ),
+            ],
+        }
+        metrics = build_performance_report(result, history)["metrics"]
+
+        self.assertEqual(metrics["trade_count"], 1)
+        self.assertAlmostEqual(metrics["average_loss_quote"], -23.8)
+        self.assertEqual(metrics["profit_factor"], 0.0)
 
     def test_report_contains_period_assumptions_notice_and_is_reproducible(self) -> None:
         report = build_performance_report(_simulator_result(), _history())

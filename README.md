@@ -241,10 +241,13 @@ Returns use the initial capital followed by each candle-close equity sample.
 Volatility is the sample standard deviation of simple per-candle returns,
 annualized using 365.2425 days per year for a continuous 24/7 market. Sharpe
 uses a zero risk-free rate; Sortino uses a zero per-period target and downside
-deviation across all periods. Both ratios and annualized volatility are
-unavailable when there are fewer than two return observations; zero
-volatility/downside deviation also makes the corresponding ratio unavailable.
-Reasons are included rather than substituting misleading values.
+deviation computed across all periods, treating positive returns as zero
+downside. Maximum drawdown is a negative percentage; its duration runs from
+the preceding peak through recovery, or to the final sample if not recovered.
+Both ratios and annualized volatility are unavailable when there are fewer
+than two return observations; zero volatility/downside deviation also makes
+the corresponding ratio unavailable. Reasons are included rather than
+substituting misleading values.
 
 Gross return before fees adds paid fees back to ending equity; modeled spread
 and slippage remain included. Turnover is filled buy plus sell quote notional
