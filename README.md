@@ -160,6 +160,19 @@ until all indicator values exist. Replay rejects invalid or gapped input,
 including data loaded with `allow_gaps=True`; it does not fill gaps or generate
 signals, orders, or performance results.
 
+`backtest.decisions.TimestampedDecisionProvider` accepts locally supplied
+decision records for replay. Each record requires `symbol`, `timeframe`,
+`decision_timestamp` (an ISO-8601 timestamp with an explicit timezone, matching
+the replay snapshot's close boundary), and `signal` (`BUY`, `SELL`, or `HOLD`).
+Optional `confidence` must be an integer from 0 to 100. Optional `risk_levels`
+must contain positive finite `suggested_entry`,
+`stop_loss`, and `take_profit` values for BUY/SELL, with directionally ordered
+levels; HOLD requires all three values to be null. Decisions are matched only
+to the snapshot with the exact UTC `decision_timestamp`. Missing timestamps
+return HOLD; malformed or mismatched records raise a validation error. This
+provider uses only supplied local records: it never calls the LLM or network
+and does not implement a strategy, order simulation, or portfolio accounting.
+
 ## Tests
 
 Run the complete offline unit-test suite with:
