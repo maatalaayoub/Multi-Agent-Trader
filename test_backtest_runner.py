@@ -186,6 +186,64 @@ class OfflineBacktestRunnerTests(unittest.TestCase):
             csv_path.name,
         )
 
+    def test_deterministic_baseline_is_separate_and_prominently_labeled(self) -> None:
+        output_path = self.root / "baseline-report.json"
+        arguments = [
+            "--candles",
+            str(self.candles_path),
+            "--baseline",
+            "deterministic-technical",
+            "--initial-capital",
+            "1000",
+            "--quote-order-size",
+            "100",
+            "--output",
+            str(output_path),
+        ]
+        code, _, stderr = self._invoke(arguments)
+
+        self.assertEqual(code, 0, stderr)
+        report = json.loads(output_path.read_text(encoding="utf-8"))
+        runner_metadata = report["metadata"]["runner"]
+        self.assertEqual(
+            runner_metadata["decision_provider"],
+            "deterministic_baseline",
+        )
+        self.assertEqual(
+            runner_metadata["decision_coverage"]["generated_records"],
+            3,
+        )
+        self.assertEqual(runner_metadata["decision_coverage"]["supplied_records"], 0)
+        self.assertIn("entry_rule", runner_metadata["baseline"])
+        self.assertIn("not the current LLM analyst", report["warnings"][0])
+        markdown = output_path.with_suffix(".md").read_text(encoding="utf-8")
+        self.assertIn("Decision provider: deterministic technical benchmark", markdown)
+        self.assertIn("EMA_20 crosses", markdown)
+        self.assertIn("not the current LLM analyst", markdown)
+
+    def test_baseline_validation_does_not_require_decision_file_or_simulate(self) -> None:
+        arguments = [
+            "--candles",
+            str(self.candles_path),
+            "--baseline",
+            "deterministic-technical",
+            "--initial-capital",
+            "1000",
+            "--quote-order-size",
+            "100",
+            "--validate-only",
+        ]
+        with patch.object(
+            self.runner.SimulatedSpotBroker,
+            "run",
+            side_effect=AssertionError("Validation mode must not simulate."),
+        ):
+            code, stdout, stderr = self._invoke(arguments)
+
+        self.assertEqual(code, 0, stderr)
+        self.assertIn("3 generated deterministic-technical decisions", stdout)
+        self.assertFalse((self.root / "report.json").exists())
+
     def test_missing_decisions_are_reported_as_fail_closed_holds(self) -> None:
         self._write_decisions([])
         output_path = self.root / "missing.json"

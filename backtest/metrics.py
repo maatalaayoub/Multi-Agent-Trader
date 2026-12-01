@@ -279,6 +279,32 @@ def render_performance_report_markdown(report: Mapping[str, Any]) -> str:
     if isinstance(runner, Mapping):
         inputs = runner.get("input_files", {})
         coverage = runner.get("decision_coverage", {})
+        baseline = runner.get("baseline")
+        if runner.get("decision_provider") == "deterministic_baseline":
+            if not isinstance(baseline, Mapping):
+                raise MetricsInputError(
+                    "deterministic baseline report metadata is missing its rules."
+                )
+            parameters = baseline.get("parameters", {})
+            lines.extend(
+                [
+                    "",
+                    "## Decision provider: deterministic technical benchmark",
+                    "",
+                    "> This is a fixed offline benchmark, not the current LLM "
+                    "analyst or strategy. Its results do not establish future "
+                    "profitability or real-money suitability.",
+                    "",
+                    f"- Benchmark: {baseline.get('label', 'unavailable')}",
+                    f"- Entry rule: {baseline.get('entry_rule', 'unavailable')}",
+                    f"- Exit rule: {baseline.get('exit_rule', 'unavailable')}",
+                    f"- Warm-up rule: {baseline.get('warmup_rule', 'unavailable')}",
+                    f"- Risk rule: {baseline.get('risk_rule', 'unavailable')}",
+                    f"- Look-ahead policy: {baseline.get('lookahead_policy', 'unavailable')}",
+                    f"- Fixed parameters: `{json.dumps(parameters, sort_keys=True)}`",
+                    f"- Sell policy: {baseline.get('sell_policy', 'unavailable')}",
+                ]
+            )
         lines.extend(
             [
                 "",

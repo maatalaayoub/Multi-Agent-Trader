@@ -293,8 +293,8 @@ added, so identical inputs produce identical output.
 `python -m backtest.run` connects the local CSV loader, causal replay,
 timestamped decision provider, simulated Spot broker, and metrics report. It
 imports no exchange, HTTP, LLM, dashboard, autopilot, or production-execution
-modules. Decisions must be supplied by the user; the runner does not generate
-or tune a strategy and does not represent the current LLM analyst.
+modules. The default workflow uses user-supplied decisions and does not
+represent the current LLM analyst.
 
 The candle input uses the OHLCV CSV schema above. Decision JSON must be a
 top-level array of decision records with the same fields and validation rules
@@ -317,15 +317,48 @@ market inputs):
   --output .\synthetic-report.json
 ```
 
+As an explicitly separate benchmark mode, `--baseline deterministic-technical`
+generates fixed decisions locally and is mutually exclusive with
+`--decisions`. It requires no decision file:
+
+```powershell
+.\.venv\Scripts\python.exe -m backtest.run `
+  --candles .\synthetic-candles.csv `
+  --baseline deterministic-technical `
+  --initial-capital 1000 `
+  --quote-order-size 100 `
+  --output .\synthetic-baseline-report.json
+```
+
+The deterministic technical benchmark is deliberately simple and fixed in
+`backtest/baselines.py`; its parameters are recorded in both report formats
+and are not optimized. After warm-up, it BUYs only when `EMA_20` crosses above
+`EMA_50`, while its logical position is flat. It SELLs only when `EMA_20`
+crosses below `EMA_50` after a prior BUY signal. A BUY uses the current
+completed snapshot's close as `suggested_entry`, with `stop_loss` two
+`ATR_14` below and `take_profit` four `ATR_14` above; invalid/non-positive
+levels fail closed to HOLD. Warm-up, missing, or invalid required values also
+produce HOLD. Decisions use the current and immediately previous completed
+snapshots only; they do not inspect later candles. SELL is a close-only Spot
+signal: the simulator remains authoritative, rejects a SELL without inventory,
+and does not permit shorting. Protective exits or rejected fills can make the
+simulator's actual inventory differ from the benchmark's logical state; this
+is a limitation of the decision-provider interface.
+
+This is a deterministic offline benchmark, **not the current LLM analyst or
+strategy**, and not a profitability assessment or recommendation for
+real-money trading. It does not tune its fixed parameters against results.
+
 The runner writes JSON to the `--output` path and Markdown beside it with the
 same basename. Existing reports are refused by default; `--overwrite` is
 required to replace report outputs and never permits overwriting either input.
-`--validate-only` validates candles, exact decision timestamps/schema, and
-simulation configuration without running the broker or writing reports. The
-reports identify input basenames, decision coverage/provenance, assumptions,
-ending open positions, and warnings that supplied decisions are not an LLM
-strategy evaluation and do not establish future profitability. This is an
-offline approximate simulation, not real-money readiness.
+`--validate-only` validates candles, decision timestamps/schema or generated
+baseline decisions, and simulation configuration without running the broker
+or writing reports. The reports identify input basenames, decision
+coverage/provenance, assumptions, ending open positions, and explicitly label
+the benchmark as separate from the current LLM analyst. They do not establish
+future profitability. This is an offline approximate simulation, not
+real-money readiness.
 
 These are deterministic summaries of approximate OHLCV fills, not exchange
 execution guarantees. OHLCV cannot reveal intrabar price paths or order-book
