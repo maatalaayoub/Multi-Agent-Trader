@@ -149,6 +149,14 @@ class SimulatedSpotBroker:
             raise SimulationInputError(
                 "decision_provider must be a local TimestampedDecisionProvider."
             )
+        if decision_provider.symbol != historical_data.symbol:
+            raise SimulationInputError(
+                "Decision provider symbol does not match historical data."
+            )
+        if decision_provider.timeframe != historical_data.timeframe:
+            raise SimulationInputError(
+                "Decision provider timeframe does not match historical data."
+            )
 
         base_currency, quote_currency = _spot_pair(historical_data.symbol)
         try:
@@ -284,6 +292,7 @@ class SimulatedSpotBroker:
             "base_currency": base_currency,
             "quote_currency": quote_currency,
             "initial_capital": self.config.initial_capital,
+            "final_mark_price": final_mark["mark_price"],
             "assumptions": {
                 "quote_order_size": self.config.quote_order_size,
                 "taker_fee_rate": self.config.taker_fee_rate,
@@ -720,6 +729,7 @@ class SimulatedSpotBroker:
         self._equity_curve.append(
             {
                 "decision_timestamp": decision_timestamp,
+                "mark_price": close_price,
                 "quote_cash": self._cash,
                 "base_inventory": {symbol: inventory} if inventory > 0 else {},
                 "fees_paid": self._fees_paid,
@@ -728,7 +738,11 @@ class SimulatedSpotBroker:
                 "marked_equity": equity,
             }
         )
-        return {"unrealized_pnl": unrealized_pnl, "equity": equity}
+        return {
+            "mark_price": close_price,
+            "unrealized_pnl": unrealized_pnl,
+            "marked_equity": equity,
+        }
 
 
 def _validate_provider_decision(
