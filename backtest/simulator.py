@@ -24,7 +24,8 @@ class SpotSimulationConfig:
     """Explicit cash and order-size assumptions for one offline Spot replay.
 
     Defaults model a 0.1% taker fee, a 10 bps full spread, 5 bps adverse
-    slippage per fill, and a 10% maximum share of each candle's volume.
+    slippage per fill, and a 10% maximum share of the preceding candle's
+    reported volume as a pre-open estimate.
     """
 
     initial_capital: float
@@ -182,10 +183,13 @@ class SimulatedSpotBroker:
                 "close": float(row["close"]),
                 "volume": float(row["volume"]),
             }
-            volume_remaining = (
-                bar["volume"] * self.config.max_participation_fraction
+            previous_volume = (
+                float(rows[index - 1][1]["volume"]) if index > 0 else 0.0
             )
-            _ensure_finite(volume_remaining, "candle participation volume")
+            volume_remaining = (
+                previous_volume * self.config.max_participation_fraction
+            )
+            _ensure_finite(volume_remaining, "estimated participation volume")
 
             position_at_open = self._positions.get(historical_data.symbol)
             if position_at_open is not None:
@@ -301,6 +305,8 @@ class SimulatedSpotBroker:
                 "max_participation_fraction": (
                     self.config.max_participation_fraction
                 ),
+                "signal_fill_timing": "next_candle_open",
+                "participation_volume_reference": "previous_completed_candle",
             },
             "quote_cash": self._cash,
             "base_inventory": dict(self._inventory),

@@ -230,7 +230,10 @@ class SimulatedSpotBrokerTests(unittest.TestCase):
 
     def test_participation_cap_partially_fills_and_cancels_signal_remainder(self) -> None:
         result = _run(
-            [{"open": 100.0}, {"open": 100.0, "volume": 2.0}],
+            [
+                {"open": 100.0, "volume": 2.0},
+                {"open": 100.0, "volume": 1_000.0},
+            ],
             [_decision(0, "BUY")],
             _config(max_participation_fraction=0.1),
         )
@@ -244,6 +247,10 @@ class SimulatedSpotBrokerTests(unittest.TestCase):
         self.assertAlmostEqual(buy["filled_quantity"], 0.2)
         self.assertAlmostEqual(buy["unfilled_quantity"], 0.8)
         self.assertEqual(buy["remainder_action"], "cancelled")
+        self.assertEqual(
+            result["assumptions"]["participation_volume_reference"],
+            "previous_completed_candle",
+        )
         self.assertAlmostEqual(result["quote_cash"], 980.0)
         self.assertAlmostEqual(result["base_inventory"][SYMBOL], 0.2)
 
@@ -386,7 +393,7 @@ class SimulatedSpotBrokerTests(unittest.TestCase):
         result = _run(
             [
                 {"open": 100.0},
-                {"open": 100.0},
+                {"open": 100.0, "volume": 2.0},
                 {"open": 100.0, "low": 94.0, "high": 105.0, "volume": 2.0},
                 {"open": 90.0, "low": 85.0, "high": 93.0, "volume": 2.0},
             ],

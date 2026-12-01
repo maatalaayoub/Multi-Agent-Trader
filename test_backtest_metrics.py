@@ -21,6 +21,7 @@ from backtest import (
     render_performance_report_markdown,
     write_performance_report,
 )
+from backtest.metrics import _completed_trade_pnls
 
 
 SYMBOL = "BTC/USDT"
@@ -236,6 +237,8 @@ def _simulator_result(history: HistoricalOHLCV | None = None) -> dict[str, objec
             "spread_bps": 0.0,
             "slippage_bps": 0.0,
             "max_participation_fraction": 0.1,
+            "signal_fill_timing": "next_candle_open",
+            "participation_volume_reference": "previous_completed_candle",
         },
         "quote_cash": final["quote_cash"],
         "base_inventory": final["base_inventory"],
@@ -266,7 +269,11 @@ class PerformanceMetricsTests(unittest.TestCase):
         self.addCleanup(self.connection_patch.stop)
 
     def test_returns_drawdown_turnover_fees_and_trade_statistics(self) -> None:
-        report = build_performance_report(_simulator_result(), _history())
+        history = _history()
+        history.candles.loc[0, ["open", "high"]] = [130.0, 130.0]
+        history.candles.loc[0, "volume"] = 2.0
+        history.candles.loc[1, "volume"] = 1_000.0
+        report = build_performance_report(_simulator_result(history), history)
         metrics = report["metrics"]
 
         self.assertAlmostEqual(metrics["initial_equity_quote"], 1_000.0)
@@ -292,7 +299,10 @@ class PerformanceMetricsTests(unittest.TestCase):
         self.assertTrue(math.isfinite(metrics["sortino_ratio"]))
 
     def test_cash_and_buy_and_hold_baselines_are_aligned_and_costed(self) -> None:
-        report = build_performance_report(_simulator_result(), _history())
+        history = _history()
+        history.candles.loc[0, "volume"] = 2.0
+        history.candles.loc[1, "volume"] = 1_000.0
+        report = build_performance_report(_simulator_result(history), history)
         baselines = report["baselines"]
         cash = baselines["no_trade_cash"]["metrics"]
         buy_hold = baselines["buy_and_hold_spot"]["metrics"]
@@ -310,10 +320,10 @@ class PerformanceMetricsTests(unittest.TestCase):
         self.assertIn("zero", cash["unavailable_reasons"]["sharpe_ratio"])
 
         self.assertIn("not a strategy result", baselines["buy_and_hold_spot"]["label"])
-        expected_gross = 1_000.0 / 1.01
-        expected_quantity = expected_gross / 100.0
+        expected_quantity = 2.0 * 0.1
+        expected_gross = expected_quantity * 100.0
         expected_fee = expected_gross * 0.01
-        expected_final_equity = expected_quantity * 90.0
+        expected_final_equity = 1_000.0 - expected_gross - expected_fee + expected_quantity * 90.0
         self.assertAlmostEqual(buy_hold["total_fees_quote"], expected_fee)
         self.assertAlmostEqual(
             buy_hold["final_equity_quote"], expected_final_equity
@@ -321,6 +331,14 @@ class PerformanceMetricsTests(unittest.TestCase):
         self.assertAlmostEqual(
             baselines["buy_and_hold_spot"]["ending_inventory"][SYMBOL],
             expected_quantity,
+        )
+        self.assertIn(
+            "second candle",
+            baselines["buy_and_hold_spot"]["assumptions"]["entry"],
+        )
+        self.assertIn(
+            "preceding completed candle",
+            report["metadata"]["fill_assumptions"]["participation_volume_reference"],
         )
 
     def test_insufficient_samples_and_undefined_trade_metrics_are_explained(self) -> None:
@@ -342,6 +360,45 @@ class PerformanceMetricsTests(unittest.TestCase):
         self.assertIsNone(metrics["average_loss_quote"])
         self.assertIsNone(metrics["profit_factor"])
         self.assertIn("No completed trades", metrics["unavailable_reasons"]["win_rate_pct"])
+        self.assertEqual(
+            report["baselines"]["buy_and_hold_spot"]["ending_inventory"], {}
+        )
+
+    def test_tiny_positive_residual_remains_open_but_exact_zero_completes_trade(self) -> None:
+        sold_quantity = 1.0 - 5e-13
+        residual = 1.0 - sold_quantity
+        buy = _fill(
+            "BUY_SIGNAL",
+            hour=1,
+            quantity=1.0,
+            gross=100.0,
+            fee=0.0,
+            inventory_after=1.0,
+        )
+        partial_sell = _fill(
+            "SELL_SIGNAL",
+            hour=2,
+            quantity=sold_quantity,
+            gross=sold_quantity * 100.0,
+            fee=0.0,
+            inventory_after=residual,
+            status="PARTIAL",
+        )
+        completed, open_count = _completed_trade_pnls([buy, partial_sell], SYMBOL)
+        self.assertEqual(completed, [])
+        self.assertEqual(open_count, 1)
+
+        full_sell = _fill(
+            "SELL_SIGNAL",
+            hour=2,
+            quantity=1.0,
+            gross=100.0,
+            fee=0.0,
+            inventory_after=0.0,
+        )
+        completed, open_count = _completed_trade_pnls([buy, full_sell], SYMBOL)
+        self.assertEqual(completed, [0.0])
+        self.assertEqual(open_count, 0)
 
     def test_profit_factor_is_zero_when_completed_trades_only_lose(self) -> None:
         history = _history(3)
@@ -364,6 +421,8 @@ class PerformanceMetricsTests(unittest.TestCase):
                 "spread_bps": 0.0,
                 "slippage_bps": 0.0,
                 "max_participation_fraction": 0.1,
+                "signal_fill_timing": "next_candle_open",
+                "participation_volume_reference": "previous_completed_candle",
             },
             "quote_cash": 976.2,
             "base_inventory": {},
@@ -445,6 +504,7 @@ class PerformanceMetricsTests(unittest.TestCase):
         self.assertIn("does not establish", report["notice"])
         self.assertIn("not a strategy result", markdown)
         self.assertIn("OHLCV simulation only", markdown)
+        self.assertIn("preceding completed candle", markdown)
 
         with tempfile.TemporaryDirectory() as temp_dir:
             json_path = Path(temp_dir) / "report.json"
@@ -472,6 +532,28 @@ class PerformanceMetricsTests(unittest.TestCase):
         mismatched_fees["fees_paid"] = 13.0
         with self.assertRaisesRegex(MetricsInputError, "does not reconcile"):
             build_performance_report(mismatched_fees, history)
+
+        mismatched_curve_fees = _simulator_result()
+        mismatched_curve_fees["equity_curve"] = list(
+            mismatched_curve_fees["equity_curve"]
+        )
+        mismatched_curve_fees["equity_curve"][-1] = dict(
+            mismatched_curve_fees["equity_curve"][-1],
+            fees_paid=13.0,
+        )
+        with self.assertRaisesRegex(MetricsInputError, "Final equity-curve fees"):
+            build_performance_report(mismatched_curve_fees, history)
+
+        mismatched_curve_fees = _simulator_result()
+        mismatched_curve_fees["equity_curve"] = list(
+            mismatched_curve_fees["equity_curve"]
+        )
+        mismatched_curve_fees["equity_curve"][-1] = dict(
+            mismatched_curve_fees["equity_curve"][-1],
+            fees_paid=13.0,
+        )
+        with self.assertRaisesRegex(MetricsInputError, "Final equity-curve fees"):
+            build_performance_report(mismatched_curve_fees, history)
 
 
 if __name__ == "__main__":

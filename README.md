@@ -197,8 +197,14 @@ The result includes the applied cost and participation assumptions.
 The simulator processes each provider result at that replay snapshot's exact
 UTC close timestamp. A BUY or SELL decision is queued and can fill no earlier
 than the next candle open; a signal on the final candle remains unexecuted
-because there is no following open. BUY spends the configured quote notional
-and SELL attempts to liquidate all existing base inventory. Shorting, leverage,
+because there is no following open. Participation for all fills during a
+candle—including signal and protective fills—is capped using only the
+preceding completed candle's reported base volume as a pre-open estimate. The
+first candle has no such estimate, so its fill cap is zero. This avoids using
+the current candle's eventual volume to justify an open fill. It is an estimate,
+not a guarantee of actual participation: current-candle volume may be lower or
+higher. BUY spends the configured quote notional and SELL attempts to liquidate
+all existing base inventory. Shorting, leverage,
 and adding to an already-open position are not supported. SELL risk levels are
 validated but explicitly marked as ignored because SELL only closes Spot
 inventory; BUY stop-loss and take-profit levels protect the opened long.
@@ -207,10 +213,10 @@ next open is used. If a BUY omits risk levels, it has no protective exit.
 
 Default cost assumptions are a 0.1% taker fee on each fill, 10 bps full spread
 (half applied adversely on each side), and 5 bps adverse slippage per fill.
-The default maximum participation is 10% of each candle's reported base
-volume, shared across fills in that candle. If a signal order exceeds this
-cap, the available portion fills and the remainder is canceled. A partially
-filled protective exit remains pending for later candles. A BUY that cannot
+The default maximum participation is 10% of the preceding completed candle's
+reported base volume, shared across fills in the next candle. If a signal order
+exceeds this estimated cap, the available portion fills and the remainder is
+canceled. A partially filled protective exit remains pending for later candles. A BUY that cannot
 cover the actual fill plus its fee is rejected rather than resized. Fees are
 deducted from quote cash; realized P&L includes allocated entry costs and exit
 fees. Unrealized P&L is the close mark minus remaining cost basis (including
@@ -239,8 +245,9 @@ select or tune a strategy. This is not a profitability assessment.
 `backtest.metrics.build_performance_report(simulation_result, historical_data)`
 consumes the simulator output and the same local `HistoricalOHLCV` series.
 It validates that close marks, timestamps, fees, and data period align. The
-report includes the data range, symbol/timeframe, capital, simulator cost
-assumptions, ending inventory, net return, gross return before fees, drawdown,
+report includes the data range, symbol/timeframe, capital, simulator cost and
+fill-timing assumptions, ending inventory, net return, gross return before fees,
+drawdown,
 annualized volatility, turnover, exposure, completed-trade statistics, and
 fee totals. It does not change or rerun the simulation.
 
@@ -254,7 +261,9 @@ the preceding peak through recovery, or to the final sample if not recovered.
 Both ratios and annualized volatility are unavailable when there are fewer
 than two return observations; zero volatility/downside deviation also makes
 the corresponding ratio unavailable. Reasons are included rather than
-substituting misleading values.
+substituting misleading values. Final cumulative equity-curve fees must match
+both result-level and fill-event fee totals within a relative tolerance of
+`1e-9` and an absolute tolerance of `1e-8` quote units.
 
 Gross return before fees adds paid fees back to ending equity; modeled spread
 and slippage remain included. Turnover is filled buy plus sell quote notional
@@ -266,10 +275,13 @@ Profit factor is unavailable when there are no losing completed trades.
 
 Two explicitly labeled baselines use the same local range and cost
 assumptions. The no-trade baseline holds starting cash. The buy-and-hold Spot
-baseline uses all starting cash net of its entry fee at the first candle open,
-applies the same spread/slippage and first-candle participation cap, and marks
-remaining inventory at the final close. It is a reference baseline, not a
-strategy result. Neither baseline forcibly liquidates inventory at the end.
+baseline remains in cash for the first candle, then invests available starting
+cash net of its entry fee at the second candle open (the first open with a
+completed prior candle available). It applies the same spread/slippage and
+participation estimate from that preceding candle's volume; with fewer than
+two candles it remains in cash. It marks remaining inventory at the final
+close. It is a reference baseline, not a strategy result. Neither baseline
+forcibly liquidates inventory at the end.
 Reports can be rendered with
 `backtest.metrics.render_performance_report_markdown()` or written to
 caller-selected local paths with

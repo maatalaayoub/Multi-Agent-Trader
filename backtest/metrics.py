@@ -13,6 +13,8 @@ from .data import HistoricalOHLCV, _timeframe_interval
 
 _SECONDS_PER_YEAR = 365.2425 * 24 * 60 * 60
 _MAX_CAPITAL = 1_000_000_000_000.0
+_FEE_RECONCILIATION_REL_TOL = 1e-9
+_FEE_RECONCILIATION_ABS_TOL = 1e-8
 
 
 class MetricsInputError(ValueError):
@@ -113,6 +115,7 @@ def build_performance_report(
             "starting_capital_quote": initial_capital,
             "quote_currency": context["quote_currency"],
             "cost_assumptions": dict(context["assumptions"]),
+            "fill_assumptions": context["fill_assumptions"],
             "sampling_frequency": (
                 f"one close-marked observation per {context['timeframe']} candle"
             ),
@@ -154,12 +157,14 @@ def build_performance_report(
                 "label": "Buy-and-hold Spot baseline (not a strategy result)",
                 "assumptions": {
                     "entry": (
-                        "Invest available starting cash at the first candle open, "
-                        "reserving enough quote for the taker fee."
+                        "Invest available starting cash at the first candle open "
+                        "with a completed prior candle available (the second candle "
+                        "in this data range), reserving enough quote for the taker fee."
                     ),
                     "liquidity": (
-                        "The same maximum participation fraction applies at the "
-                        "first candle; any unfilled cash remains cash."
+                        "The maximum participation fraction is applied to the "
+                        "preceding completed candle's reported volume; any unfilled "
+                        "cash remains cash. With fewer than two candles, no entry occurs."
                     ),
                     "end_state": (
                         "No forced liquidation; remaining base is marked at the "
@@ -251,6 +256,14 @@ def render_performance_report_markdown(report: Mapping[str, Any]) -> str:
         "max_participation_fraction",
     ):
         lines.append(f"| {key} | {_format_value(assumptions[key])} |")
+    fill_assumptions = metadata["fill_assumptions"]
+    lines.extend(
+        [
+            f"| Signal fill timing | {fill_assumptions['signal_fill_timing']} |",
+            "| Participation volume reference | "
+            f"{fill_assumptions['participation_volume_reference']} |",
+        ]
+    )
 
     lines.extend(["", "## Simulation metrics", "", "| Metric | Value |", "|---|---:|"])
     for label, key in rows:
@@ -346,6 +359,13 @@ def _validate_inputs(
     assumptions = _validate_assumptions(
         simulation_result.get("assumptions"), initial_capital
     )
+    fill_assumptions = {
+        "signal_fill_timing": "next candle open",
+        "participation_volume_reference": (
+            "preceding completed candle's reported base volume as a pre-open "
+            "estimate; the first candle has no estimate and a zero fill cap"
+        ),
+    }
 
     curve = simulation_result.get("equity_curve")
     if not isinstance(curve, Sequence) or isinstance(curve, (str, bytes)) or not curve:
@@ -521,7 +541,26 @@ def _validate_inputs(
     reported_fees = _finite_number(
         simulation_result.get("fees_paid"), "fees_paid", minimum=0.0
     )
-    if not math.isclose(total_fees, reported_fees, rel_tol=1e-9, abs_tol=1e-8):
+    final_curve_fees = _finite_number(
+        curve[-1].get("fees_paid"),
+        "final equity-curve fees_paid",
+        minimum=0.0,
+    )
+    if not math.isclose(
+        final_curve_fees,
+        reported_fees,
+        rel_tol=_FEE_RECONCILIATION_REL_TOL,
+        abs_tol=_FEE_RECONCILIATION_ABS_TOL,
+    ):
+        raise MetricsInputError(
+            "Final equity-curve fees_paid does not reconcile with result fees."
+        )
+    if not math.isclose(
+        total_fees,
+        reported_fees,
+        rel_tol=_FEE_RECONCILIATION_REL_TOL,
+        abs_tol=_FEE_RECONCILIATION_ABS_TOL,
+    ):
         raise MetricsInputError("fees_paid does not reconcile with simulated fill events.")
 
     periods_per_year = _SECONDS_PER_YEAR / interval_seconds
@@ -532,6 +571,7 @@ def _validate_inputs(
         "quote_currency": simulation_result.get("quote_currency"),
         "initial_capital": initial_capital,
         "assumptions": assumptions,
+        "fill_assumptions": fill_assumptions,
         "events": events,
         "total_fees": reported_fees,
         "quote_cash": quote_cash,
@@ -550,6 +590,12 @@ def _validate_assumptions(
 ) -> dict[str, float]:
     if not isinstance(value, Mapping):
         raise MetricsInputError("simulator assumptions must be a mapping.")
+    if value.get("signal_fill_timing") != "next_candle_open":
+        raise MetricsInputError("Unsupported or missing signal fill-timing assumption.")
+    if value.get("participation_volume_reference") != "previous_completed_candle":
+        raise MetricsInputError(
+            "Unsupported or missing participation-volume reference assumption."
+        )
     required = (
         "quote_order_size",
         "taker_fee_rate",
@@ -635,16 +681,11 @@ def _completed_trade_pnls(
                     "Simulator events contain an additional BUY while a position is open."
                 )
             reported_inventory = event.get("base_inventory_after")
-            if reported_inventory is not None and not math.isclose(
-                _finite_number(
-                    reported_inventory,
-                    "event base_inventory_after",
-                    minimum=0.0,
-                ),
-                fill_quantity,
-                rel_tol=1e-9,
-                abs_tol=1e-12,
-            ):
+            if reported_inventory is not None and _finite_number(
+                reported_inventory,
+                "event base_inventory_after",
+                minimum=0.0,
+            ) != fill_quantity:
                 raise MetricsInputError(
                     f"Simulator event {index} inventory does not reconcile to its BUY fill."
                 )
@@ -674,16 +715,11 @@ def _completed_trade_pnls(
                     "event base_inventory_after",
                     minimum=0.0,
                 )
-                if not math.isclose(
-                    reported_inventory,
-                    quantity,
-                    rel_tol=1e-9,
-                    abs_tol=1e-12,
-                ):
+                if reported_inventory != quantity:
                     raise MetricsInputError(
                         f"Simulator event {index} inventory does not reconcile to its SELL fill."
                     )
-            closed = quantity <= 1e-12
+            closed = quantity == 0.0
             if closed:
                 completed.append(open_trade_pnl)
                 quantity = 0.0
@@ -694,7 +730,7 @@ def _completed_trade_pnls(
                 f"Simulator event {index} has an unsupported filled reason."
             )
 
-    return completed, 1 if quantity > 1e-12 else 0
+    return completed, 1 if quantity > 0.0 else 0
 
 
 def _calculate_metrics(
@@ -899,33 +935,47 @@ def _buy_and_hold_points(
     initial_capital: float,
     assumptions: Mapping[str, float],
 ) -> tuple[list[dict[str, Any]], dict[str, float]]:
-    first_row = next(historical_data.candles.iterrows())[1]
-    first_open = _finite_number(first_row["open"], "first candle open")
-    first_volume = _finite_number(first_row["volume"], "first candle volume", minimum=0.0)
     impact_rate = (
         assumptions["spread_bps"] / 2 + assumptions["slippage_bps"]
     ) / 10_000
-    buy_price = first_open * (1 + impact_rate)
-    buy_price = _finite_number(buy_price, "buy-and-hold entry price")
-    if buy_price <= 0:
-        raise MetricsInputError("Buy-and-hold entry price must be positive.")
-    gross_budget = initial_capital / (1 + assumptions["taker_fee_rate"])
-    requested_quantity = gross_budget / buy_price
-    volume_cap = first_volume * assumptions["max_participation_fraction"]
-    quantity = min(requested_quantity, volume_cap)
-    gross = quantity * buy_price
-    fees = gross * assumptions["taker_fee_rate"]
-    cash = initial_capital - gross - fees
-    if not all(math.isfinite(value) for value in (quantity, gross, fees, cash)):
-        raise MetricsInputError("Buy-and-hold baseline calculations are not finite.")
-    if cash < -1e-8:
-        raise MetricsInputError("Buy-and-hold baseline produced negative cash.")
-    cash = max(0.0, cash)
+    candles = historical_data.candles
+    quantity = 0.0
+    gross = 0.0
+    fees = 0.0
+    cash = initial_capital
+    if len(candles) > 1:
+        entry_row = candles.iloc[1]
+        previous_volume = _finite_number(
+            candles.iloc[0]["volume"], "preceding candle volume", minimum=0.0
+        )
+        entry_open = _finite_number(entry_row["open"], "buy-and-hold entry open")
+        buy_price = _finite_number(
+            entry_open * (1 + impact_rate),
+            "buy-and-hold entry price",
+        )
+        if buy_price <= 0:
+            raise MetricsInputError("Buy-and-hold entry price must be positive.")
+        gross_budget = initial_capital / (1 + assumptions["taker_fee_rate"])
+        requested_quantity = gross_budget / buy_price
+        volume_cap = (
+            previous_volume * assumptions["max_participation_fraction"]
+        )
+        quantity = min(requested_quantity, volume_cap)
+        gross = quantity * buy_price
+        fees = gross * assumptions["taker_fee_rate"]
+        cash = initial_capital - gross - fees
+        if not all(math.isfinite(value) for value in (quantity, gross, fees, cash)):
+            raise MetricsInputError("Buy-and-hold baseline calculations are not finite.")
+        if cash < -1e-8:
+            raise MetricsInputError("Buy-and-hold baseline produced negative cash.")
+        cash = max(0.0, cash)
 
     points = []
-    for point in sample_points:
+    for index, point in enumerate(sample_points):
         mark_price = float(point["mark_price"])
-        equity = cash + quantity * mark_price
+        point_quantity = quantity if index > 0 else 0.0
+        point_cash = cash if index > 0 else initial_capital
+        equity = point_cash + point_quantity * mark_price
         if not math.isfinite(equity) or equity <= 0:
             raise MetricsInputError("Buy-and-hold baseline equity is invalid.")
         points.append(
@@ -933,9 +983,11 @@ def _buy_and_hold_points(
                 "timestamp": point["timestamp"],
                 "mark_price": mark_price,
                 "equity": equity,
-                "quote_cash": cash,
+                "quote_cash": point_cash,
                 "base_inventory": (
-                    {historical_data.symbol: quantity} if quantity > 0 else {}
+                    {historical_data.symbol: point_quantity}
+                    if point_quantity > 0
+                    else {}
                 ),
             }
         )
