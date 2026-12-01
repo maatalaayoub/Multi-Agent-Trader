@@ -455,39 +455,39 @@ def execute_order(request: ExecutionRequest) -> dict[str, Any]:
 
     with STATE_LOCK:
         latest = LATEST_RUN
-    if latest is None:
-        raise HTTPException(
-            status_code=409, detail="Run analysis before requesting an order."
-        )
-    if latest.get("analysis_run_id") != analysis_run_id:
-        raise HTTPException(
-            status_code=409,
-            detail="The analysis run is stale or does not match the latest approval.",
-        )
-    risk_decision = latest.get("risk_decision")
-    if (
-        not isinstance(risk_decision, Mapping)
-        or risk_decision.get("approved") is not True
-        or risk_decision.get("decision") != "APPROVED"
-    ):
-        raise HTTPException(
-            status_code=409,
-            detail="The current analysis run does not contain an approved decision.",
-        )
+        if latest is None:
+            raise HTTPException(
+                status_code=409, detail="Run analysis before requesting an order."
+            )
+        if latest.get("analysis_run_id") != analysis_run_id:
+            raise HTTPException(
+                status_code=409,
+                detail="The analysis run is stale or does not match the latest approval.",
+            )
+        risk_decision = latest.get("risk_decision")
+        if (
+            not isinstance(risk_decision, Mapping)
+            or risk_decision.get("approved") is not True
+            or risk_decision.get("decision") != "APPROVED"
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="The current analysis run does not contain an approved decision.",
+            )
 
-    with EXECUTION_IDEMPOTENCY_LOCK:
-        if request_id in CONSUMED_EXECUTION_REQUEST_IDS:
-            raise HTTPException(
-                status_code=409,
-                detail="This execution request ID has already been consumed.",
-            )
-        if analysis_run_id in CONSUMED_ANALYSIS_RUN_IDS:
-            raise HTTPException(
-                status_code=409,
-                detail="This analysis run has already been used for an execution request.",
-            )
-        CONSUMED_EXECUTION_REQUEST_IDS.add(request_id)
-        CONSUMED_ANALYSIS_RUN_IDS.add(analysis_run_id)
+        with EXECUTION_IDEMPOTENCY_LOCK:
+            if request_id in CONSUMED_EXECUTION_REQUEST_IDS:
+                raise HTTPException(
+                    status_code=409,
+                    detail="This execution request ID has already been consumed.",
+                )
+            if analysis_run_id in CONSUMED_ANALYSIS_RUN_IDS:
+                raise HTTPException(
+                    status_code=409,
+                    detail="This analysis run has already been used for an execution request.",
+                )
+            CONSUMED_EXECUTION_REQUEST_IDS.add(request_id)
+            CONSUMED_ANALYSIS_RUN_IDS.add(analysis_run_id)
 
     return _run_execution(
         dry_run=False,

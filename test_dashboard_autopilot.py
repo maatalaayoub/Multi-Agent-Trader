@@ -162,10 +162,20 @@ class DashboardAutopilotTests(unittest.TestCase):
                         analysis_run_id=analysis_run_id,
                     )
                 )
+            with self.assertRaises(HTTPException) as run_reused:
+                dashboard_app.execute_order(
+                    dashboard_app.ExecutionRequest(
+                        dry_run=False,
+                        confirm=True,
+                        request_id="test-request-0003",
+                        analysis_run_id=analysis_run_id,
+                    )
+                )
 
         execute.assert_called_once()
         self.assertEqual(first["order_id"], "mock-order")
         self.assertEqual(raised.exception.status_code, 409)
+        self.assertEqual(run_reused.exception.status_code, 409)
 
     def test_concurrent_duplicate_execution_is_rejected_before_second_dispatch(self) -> None:
         analysis_run_id = "e" * 32
@@ -238,6 +248,47 @@ class DashboardAutopilotTests(unittest.TestCase):
         self.assertEqual(response["status"], "DRY_RUN")
         execute.assert_called_once()
         self.assertTrue(execute.call_args.kwargs["dry_run"])
+
+    def test_manual_execution_still_requires_testnet_opt_in_and_confirmation(self) -> None:
+        analysis_run_id = "f" * 32
+        with dashboard_app.STATE_LOCK:
+            dashboard_app.LATEST_RUN = {
+                "analysis_run_id": analysis_run_id,
+                "risk_decision": {"approved": True, "decision": "APPROVED"},
+                "market_snapshot": {"symbol": "BTC/USDT", "timeframe": "1h"},
+            }
+        cases = (
+            (False, True, True, 403),
+            (True, False, True, 403),
+            (True, True, False, 400),
+        )
+        with patch.object(dashboard_app, "execute_demo_order") as execute:
+            for index, (use_testnet, allow_execution, confirm, status) in enumerate(cases):
+                with self.subTest(
+                    use_testnet=use_testnet,
+                    allow_execution=allow_execution,
+                    confirm=confirm,
+                ):
+                    with (
+                        patch.object(dashboard_app, "USE_TESTNET", use_testnet),
+                        patch.object(
+                            dashboard_app,
+                            "ALLOW_TESTNET_EXECUTION",
+                            allow_execution,
+                        ),
+                        self.assertRaises(HTTPException) as raised,
+                    ):
+                        dashboard_app.execute_order(
+                            dashboard_app.ExecutionRequest(
+                                dry_run=False,
+                                confirm=confirm,
+                                request_id=f"manual-gate-request-{index:02d}",
+                                analysis_run_id=analysis_run_id,
+                            )
+                        )
+                    self.assertEqual(raised.exception.status_code, status)
+
+        execute.assert_not_called()
 
     def test_missing_and_malformed_execution_ids_never_call_executor(self) -> None:
         analysis_run_id = "b" * 32
