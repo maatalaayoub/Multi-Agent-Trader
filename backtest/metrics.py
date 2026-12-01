@@ -275,6 +275,55 @@ def render_performance_report_markdown(report: Mapping[str, Any]) -> str:
             rendered = _format_metric(key, value)
         lines.append(f"| {label} | {rendered} |")
 
+    runner = metadata.get("runner")
+    if isinstance(runner, Mapping):
+        inputs = runner.get("input_files", {})
+        coverage = runner.get("decision_coverage", {})
+        lines.extend(
+            [
+                "",
+                "## Run inputs and decision provenance",
+                "",
+                f"- Candle input: `{inputs.get('candles', 'unavailable')}`",
+                f"- Decision input: `{inputs.get('decisions', 'unavailable')}`",
+                f"- Decision provenance: {runner.get('decision_provenance', 'unspecified')}",
+                "- Decision coverage: "
+                f"{coverage.get('matched_records', 0)} matched / "
+                f"{coverage.get('replay_timestamps', 0)} replay timestamps; "
+                f"{coverage.get('missing_records', 0)} missing.",
+                "",
+                "### Warnings",
+                "",
+            ]
+        )
+        for warning in report.get("warnings", []):
+            lines.append(f"- {warning}")
+
+        ending_state = report.get("ending_state", {})
+        if isinstance(ending_state, Mapping):
+            inventory = ending_state.get("base_inventory", {})
+            open_positions = ending_state.get("open_positions", {})
+            lines.extend(
+                [
+                    "",
+                    "## Ending state",
+                    "",
+                    f"- Quote cash: {_format_value(ending_state.get('quote_cash'))}",
+                    "- Base inventory: "
+                    + (
+                        json.dumps(inventory, sort_keys=True)
+                        if inventory
+                        else "none"
+                    ),
+                    "- Open positions: "
+                    + (
+                        json.dumps(open_positions, sort_keys=True)
+                        if open_positions
+                        else "none"
+                    ),
+                ]
+            )
+
     lines.extend(
         [
             "",
