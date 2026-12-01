@@ -148,6 +148,18 @@ are validated. Missing expected intervals are rejected by default. Passing
 or interpolates candles. This is only an input loader, not a backtest engine,
 strategy, or performance evaluation.
 
+`backtest.replay_market_snapshots()` consumes a validated `HistoricalOHLCV`
+object and emits one snapshot per row. CSV `timestamp` is the candle **open**
+time; replay's `decision_timestamp` and `last_closed_timestamp` are the UTC
+candle **close** boundary. Each historical row is treated as complete at that
+boundary, so replay does not drop the final row as the live-fetch path does.
+Indicators use only the prefix through the current closed candle and the same
+`ta` EMA, RSI, MACD, ATR, and 30-candle support/resistance formulas as the live
+path. Snapshots remain `ready=False` with unavailable indicators set to `null`
+until all indicator values exist. Replay rejects invalid or gapped input,
+including data loaded with `allow_gaps=True`; it does not fill gaps or generate
+signals, orders, or performance results.
+
 ## Tests
 
 Run the complete offline unit-test suite with:
