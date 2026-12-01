@@ -123,6 +123,7 @@ class SimulatedSpotBrokerTests(unittest.TestCase):
         for invalid in (
             {"initial_capital": 0.0},
             {"initial_capital": float("inf")},
+            {"initial_capital": 10**10_000},
             {"initial_capital": True},
             {"quote_order_size": 1_001.0},
             {"taker_fee_rate": float("nan")},
@@ -165,9 +166,19 @@ class SimulatedSpotBrokerTests(unittest.TestCase):
         self.assertEqual(result["base_inventory"], {})
         self.assertEqual(result["fees_paid"], 0.0)
         self.assertEqual(result["marked_equity"], 1_000.0)
+        self.assertEqual(len(result["equity_curve"]), 2)
         self.assertFalse(
             any(event["event_type"] == "SIMULATED_FILL" for event in result["events"])
         )
+
+    def test_simulator_rejects_non_local_decision_provider_without_calling_it(self) -> None:
+        class ExternalProvider:
+            def decision_for(self, snapshot: dict[str, object]) -> dict[str, object]:
+                raise AssertionError("A non-local provider must never be called.")
+
+        broker = SimulatedSpotBroker(_config())
+        with self.assertRaisesRegex(SimulationInputError, "local TimestampedDecisionProvider"):
+            broker.run(_history([{"open": 100.0}]), ExternalProvider())
 
     def test_buy_fills_at_next_bar_open_not_at_decision_close(self) -> None:
         result = _run(
@@ -208,6 +219,10 @@ class SimulatedSpotBrokerTests(unittest.TestCase):
         self.assertAlmostEqual(result["quote_cash"], 999.0)
         self.assertAlmostEqual(result["base_inventory"][SYMBOL], expected_quantity)
         self.assertAlmostEqual(result["open_positions"][SYMBOL]["entry_price"], expected_price)
+        self.assertAlmostEqual(
+            result["unrealized_pnl"],
+            expected_quantity * 100.0 - 1_001.0,
+        )
         self.assertAlmostEqual(
             result["marked_equity"],
             999.0 + expected_quantity * 100.0,
@@ -269,6 +284,7 @@ class SimulatedSpotBrokerTests(unittest.TestCase):
         result = _run(
             [{"open": 100.0}, {"open": 100.0}, {"open": 120.0}],
             [_decision(0, "BUY"), _decision(1, "SELL")],
+            _config(taker_fee_rate=0.01),
         )
 
         sells = [
@@ -281,8 +297,9 @@ class SimulatedSpotBrokerTests(unittest.TestCase):
         self.assertEqual(sells[0]["status"], "FILLED")
         self.assertAlmostEqual(sells[0]["filled_quantity"], 1.0)
         self.assertEqual(result["base_inventory"], {})
-        self.assertAlmostEqual(result["quote_cash"], 1_020.0)
-        self.assertAlmostEqual(result["realized_pnl"], 20.0)
+        self.assertAlmostEqual(result["quote_cash"], 1_017.8)
+        self.assertAlmostEqual(result["fees_paid"], 2.2)
+        self.assertAlmostEqual(result["realized_pnl"], 17.8)
 
     def _run_protected_position(
         self, final_bar: dict[str, float]
@@ -364,6 +381,43 @@ class SimulatedSpotBrokerTests(unittest.TestCase):
         self.assertEqual(target["reference_price"], 110.0)
         self.assertEqual(target["fill_timing"], "bar_open_gap")
         self.assertEqual(target_gap["quote_cash"], 210.0)
+
+    def test_partial_protective_exit_respects_volume_and_remains_pending(self) -> None:
+        result = _run(
+            [
+                {"open": 100.0},
+                {"open": 100.0},
+                {"open": 100.0, "low": 94.0, "high": 105.0, "volume": 2.0},
+                {"open": 90.0, "low": 85.0, "high": 93.0, "volume": 2.0},
+            ],
+            [_decision(0, "BUY", risk_levels=_levels())],
+            _config(initial_capital=200.0, max_participation_fraction=0.1),
+        )
+
+        stop_fills = [
+            event
+            for event in result["events"]
+            if event.get("reason") == "STOP_LOSS"
+        ]
+        self.assertEqual([event["status"] for event in stop_fills], ["PARTIAL", "PARTIAL"])
+        self.assertEqual(
+            [event["remainder_action"] for event in stop_fills],
+            ["remains_pending", "remains_pending"],
+        )
+        self.assertAlmostEqual(result["base_inventory"][SYMBOL], 0.6)
+        self.assertAlmostEqual(result["open_positions"][SYMBOL]["quantity"], 0.6)
+
+    def test_final_candle_decision_is_not_executed_without_a_following_open(self) -> None:
+        result = _run([{"open": 100.0}], [_decision(0, "BUY")])
+
+        decision = next(
+            event for event in result["events"] if event["event_type"] == "DECISION"
+        )
+        self.assertEqual(decision["outcome"], "NO_NEXT_CANDLE")
+        self.assertFalse(
+            any(event["event_type"] == "SIMULATED_FILL" for event in result["events"])
+        )
+        self.assertEqual(result["quote_cash"], 1_000.0)
 
     def test_simulation_is_reproducible(self) -> None:
         bars = [

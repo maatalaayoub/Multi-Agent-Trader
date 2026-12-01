@@ -176,10 +176,16 @@ and does not implement a strategy, order simulation, or portfolio accounting.
 ## Offline simulated Spot broker
 
 `backtest.simulator.SimulatedSpotBroker` runs a deterministic cash-only
-simulation over one validated local symbol series and a `DecisionProvider`.
+simulation over one validated local symbol series and a
+`TimestampedDecisionProvider`.
 Create a `SpotSimulationConfig` with explicit `initial_capital` and
 `quote_order_size`; no account state is read from the exchange. This module is
 isolated from production execution and has no network or live-order path.
+Initial capital must be greater than zero and at most 1e12 quote units;
+`quote_order_size` must be positive and no greater than initial capital.
+Configuration validation also limits taker fees to 0-10%, spread and slippage
+to 0-1000 bps each, and participation to greater than zero through 100%.
+The result includes the applied cost and participation assumptions.
 
 The simulator processes each provider result at that replay snapshot's exact
 UTC close timestamp. A BUY or SELL decision is queued and can fill no earlier
@@ -189,6 +195,8 @@ and SELL attempts to liquidate all existing base inventory. Shorting, leverage,
 and adding to an already-open position are not supported. SELL risk levels are
 validated but explicitly marked as ignored because SELL only closes Spot
 inventory; BUY stop-loss and take-profit levels protect the opened long.
+The BUY `suggested_entry` is validated but does not set the fill price; the
+next open is used. If a BUY omits risk levels, it has no protective exit.
 
 Default cost assumptions are a 0.1% taker fee on each fill, 10 bps full spread
 (half applied adversely on each side), and 5 bps adverse slippage per fill.
@@ -198,8 +206,12 @@ cap, the available portion fills and the remainder is canceled. A partially
 filled protective exit remains pending for later candles. A BUY that cannot
 cover the actual fill plus its fee is rejected rather than resized. Fees are
 deducted from quote cash; realized P&L includes allocated entry costs and exit
-fees, unrealized P&L is marked against the remaining position cost basis, and
-equity is quote cash plus the final candle-close value of base inventory.
+fees. Unrealized P&L is the close mark minus remaining cost basis (including
+entry fees) and does not subtract hypothetical future exit costs. Marked equity
+is quote cash plus the final candle-close value of base inventory. Each run
+uses one symbol series; balances and positions are isolated to that run. Open
+positions are not forcibly liquidated at the end; any remaining inventory is
+reported and marked at the final close.
 
 Stops and targets are evaluated only after entry, against subsequent candle
 opens and ranges. If a candle touches both stop and target, the stop is applied.

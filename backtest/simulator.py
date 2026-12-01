@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .data import HistoricalOHLCV
-from .decisions import DecisionProvider
+from .decisions import TimestampedDecisionProvider
 from .replay import ReplayInputError, replay_market_snapshots
 
 
@@ -131,7 +131,7 @@ class SimulatedSpotBroker:
     def run(
         self,
         historical_data: HistoricalOHLCV,
-        decision_provider: DecisionProvider,
+        decision_provider: TimestampedDecisionProvider,
     ) -> dict[str, Any]:
         """Replay decisions at candle closes and execute them no earlier than
         the following candle open.
@@ -141,14 +141,13 @@ class SimulatedSpotBroker:
         """
         if self._has_run:
             raise SimulationInputError("A simulated broker instance can run only once.")
-        self._has_run = True
         if not isinstance(historical_data, HistoricalOHLCV):
             raise SimulationInputError(
                 "historical_data must be a validated HistoricalOHLCV object."
             )
-        if not callable(getattr(decision_provider, "decision_for", None)):
+        if type(decision_provider) is not TimestampedDecisionProvider:
             raise SimulationInputError(
-                "decision_provider must implement decision_for(snapshot)."
+                "decision_provider must be a local TimestampedDecisionProvider."
             )
 
         base_currency, quote_currency = _spot_pair(historical_data.symbol)
@@ -164,6 +163,7 @@ class SimulatedSpotBroker:
                 "Replay snapshots do not align with the historical candle rows."
             )
 
+        self._has_run = True
         pending_order: dict[str, Any] | None = None
         for index, (snapshot, (_, row)) in enumerate(zip(snapshots, rows)):
             bar = {
@@ -284,6 +284,15 @@ class SimulatedSpotBroker:
             "base_currency": base_currency,
             "quote_currency": quote_currency,
             "initial_capital": self.config.initial_capital,
+            "assumptions": {
+                "quote_order_size": self.config.quote_order_size,
+                "taker_fee_rate": self.config.taker_fee_rate,
+                "spread_bps": self.config.spread_bps,
+                "slippage_bps": self.config.slippage_bps,
+                "max_participation_fraction": (
+                    self.config.max_participation_fraction
+                ),
+            },
             "quote_cash": self._cash,
             "base_inventory": dict(self._inventory),
             "open_positions": {
@@ -375,6 +384,7 @@ class SimulatedSpotBroker:
 
         self._cash -= total_cost
         self._fees_paid += fee_quote
+        _ensure_finite(self._fees_paid, "fees paid")
         self._inventory[symbol] = filled_quantity
         self._positions[symbol] = _Position(
             symbol=symbol,
@@ -785,7 +795,12 @@ def _validate_risk_levels(
             raise SimulationInputError(
                 f"risk_levels.{name} must be a positive finite number."
             )
-        number = float(value)
+        try:
+            number = float(value)
+        except (OverflowError, ValueError) as error:
+            raise SimulationInputError(
+                f"risk_levels.{name} must be a positive finite number."
+            ) from error
         if not math.isfinite(number) or number <= 0:
             raise SimulationInputError(
                 f"risk_levels.{name} must be a positive finite number."
@@ -848,6 +863,7 @@ def _spot_pair(symbol: str) -> tuple[str, str]:
         or not parts[1]
         or ":" in symbol
         or symbol != symbol.strip()
+        or any(part != part.strip() or any(char.isspace() for char in part) for part in parts)
     ):
         raise SimulationInputError(
             "Simulator supports Spot symbols in BASE/QUOTE form only."
