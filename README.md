@@ -41,7 +41,8 @@ if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 
 The `.env` copy command preserves an existing `.env`. Edit that local file to
 configure your own Binance **Spot Testnet** credentials and, optionally, an
-LLM API key and endpoint. Never put credentials in this README or commit them.
+LLM API key and endpoint. Set a private random `DASHBOARD_API_TOKEN` there as
+well. Never put credentials or the token in this README or commit them.
 `.env` is listed in `.gitignore`.
 
 **Review the copied template before using it:** the current `.env.example`
@@ -71,15 +72,21 @@ python -m pip install -r requirements.txt
 ```
 
 Open <http://127.0.0.1:8000>. The dashboard binds to `127.0.0.1` by default.
-**It has no authentication. Do not bind it to `0.0.0.0`, expose it to a
-network, or put it behind a public proxy.**
+The dashboard requires a bearer token for every `/api/*` route. Enter the
+`DASHBOARD_API_TOKEN` value in the password field; it is held only in page
+memory, sent in the Authorization header, and cleared when the page is closed
+or locked. The token is not stored in browser storage, cookies, or URLs. If the
+server token is missing or empty, API requests fail closed. Keep loopback
+binding enabled as defense in depth; authentication does not make an
+untrusted/public proxy or unencrypted tunnel safe.
+
 The dashboard also rejects an ASGI HTTP server scope whose bind host is
 non-loopback, and direct `python dashboard_app.py` startup fails before uvicorn
 starts for a non-loopback host. A confirmed manual Testnet execution requires
 both a request ID and the server-issued ID for the current approved analysis.
 Each analysis run and request ID can be consumed only once in the dashboard
 process; replays or stale analysis IDs are rejected with a conflict. These IDs
-are duplicate protection, not authentication.
+are duplicate protection, not a replacement for authentication.
 
 Use **Run Analysis & Risk Check** for the market → analyst → risk pipeline, or
 **Dry Run Order** to validate sizing without submitting an order. Dashboard
@@ -457,6 +464,13 @@ not invoke that entry point.
 - Execution is restricted to Binance Spot Testnet; `ALLOW_TESTNET_EXECUTION`
   defaults to `False`. Autopilot also defaults to `False` and requires
   `USE_TESTNET=True`.
+- The risk manager caps risk per trade at 1.0%, even if
+  `RISK_PER_TRADE_PCT` is configured higher. The execution agent independently
+  caps each requested quote-sized market order at 50 USDT and fails closed if
+  the exchange does not confirm quote-sized market-order support. A market
+  order's actual fill cost and fees may differ; 50 USDT is not a guarantee of
+  final total spend. Live execution also rejects snapshots older than one
+  timeframe beyond candle close or tickers more than 15 seconds old.
 - Testnet behavior does not establish how a strategy would perform with real
   funds. Backtesting and profitability have not been established.
 - This is experimental software, not a production-ready trading system or

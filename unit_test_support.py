@@ -6,6 +6,7 @@ import os
 _LOCAL_SETTINGS = (
     "EXCHANGE_API_KEY",
     "EXCHANGE_SECRET_KEY",
+    "DASHBOARD_API_TOKEN",
     "LLM_API_KEY",
     "LLM_BASE_URL",
     "LLM_MODEL",

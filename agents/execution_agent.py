@@ -2,6 +2,7 @@
 
 import math
 from collections.abc import Mapping
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import ccxt
@@ -10,6 +11,7 @@ from config import (
     ALLOW_TESTNET_EXECUTION,
     EXCHANGE_API_KEY,
     EXCHANGE_SECRET_KEY,
+    MAX_QUOTE_EXPOSURE_USDT,
     USE_TESTNET,
 )
 from data.market_data import MarketDataError, get_market_snapshot
@@ -17,6 +19,11 @@ from data.market_data import MarketDataError, get_market_snapshot
 
 class ExecutionValidationError(ValueError):
     """Raised when an approved order fails local or exchange checks."""
+
+
+MAX_MARKET_TICKER_AGE_SECONDS = 15
+MAX_CLOCK_SKEW_SECONDS = 5
+TIMEFRAME_SECONDS = {"15m": 900, "1h": 3600, "4h": 14400, "1d": 86400}
 
 
 def execute_demo_order(
@@ -28,7 +35,9 @@ def execute_demo_order(
 
     Dry runs never include API credentials or submit orders. If testnet market
     metadata is unavailable, dry runs use local sizing checks and report that
-    precision and exchange minimums could not be confirmed.
+    precision and exchange minimums could not be confirmed. Live market orders
+    require quote-sized order support and are capped at the configured hard
+    quote limit; actual fill cost and fees may differ.
     """
     if not isinstance(risk_decision, Mapping):
         return _result("SKIPPED", None, None, None, None, ["Risk decision is invalid."])
@@ -67,9 +76,9 @@ def execute_demo_order(
             ["Approved decision has no valid BUY or SELL source signal."],
         )
 
-    amount = _positive_number(risk_decision.get("position_size_base"))
-    quote_cap = _positive_number(risk_decision.get("position_size_quote"))
-    if amount is None or quote_cap is None:
+    approved_amount = _positive_number(risk_decision.get("position_size_base"))
+    approved_quote = _positive_number(risk_decision.get("position_size_quote"))
+    if approved_amount is None or approved_quote is None:
         return _result(
             "FAILED",
             None,
@@ -77,6 +86,15 @@ def execute_demo_order(
             side,
             None,
             ["Approved decision must include positive position sizing."],
+        )
+    if _positive_number(risk_decision.get("entry_price")) is None:
+        return _result(
+            "FAILED",
+            None,
+            symbol,
+            side,
+            None,
+            ["Approved decision must include a positive finite entry price."],
         )
 
     if not dry_run and (not USE_TESTNET or not ALLOW_TESTNET_EXECUTION):
@@ -93,27 +111,55 @@ def execute_demo_order(
     if snapshot_error:
         return _result("FAILED", None, symbol, side, None, [snapshot_error])
 
-    price = _positive_number(snapshot.get("last_close_price")) if snapshot else None
-    if price is None and dry_run:
-        price = _positive_number(risk_decision.get("entry_price"))
-    if price is None:
+    snapshot_price = (
+        _positive_number(snapshot.get("last_close_price")) if snapshot else None
+    )
+    if snapshot_price is None and dry_run:
+        snapshot_price = _positive_number(risk_decision.get("entry_price"))
+    if snapshot_price is None:
         return _result(
             "FAILED",
             None,
             symbol,
             side,
             None,
-            ["A positive market reference price is required."],
+            ["A positive finite market reference price is required."],
         )
 
-    amount = min(amount, quote_cap / price)
-    if not math.isfinite(amount) or amount <= 0:
+    if not dry_run:
+        if (
+            not symbol
+            or not isinstance(snapshot, Mapping)
+            or snapshot.get("symbol") != symbol
+        ):
+            return _result(
+                "FAILED",
+                None,
+                symbol,
+                side,
+                None,
+                ["A matching market snapshot and symbol are required."],
+            )
+        try:
+            _validate_snapshot_freshness(
+                snapshot, risk_decision.get("timeframe"), _utc_now()
+            )
+        except ExecutionValidationError as error:
+            return _result("FAILED", None, symbol, side, None, [str(error)])
+
+    quote_amount = min(
+        approved_quote,
+        approved_amount * snapshot_price,
+        MAX_QUOTE_EXPOSURE_USDT,
+    )
+    if not math.isfinite(quote_amount) or quote_amount <= 0:
         return _result(
-            "FAILED", None, symbol, side, None, ["Order amount is invalid."]
+            "FAILED", None, symbol, side, None, ["Order quote amount is invalid."]
         )
+    amount = quote_amount / snapshot_price
 
     if dry_run:
-        return _dry_run(symbol, side, amount, price, quote_cap)
+        return _dry_run(symbol, side, amount, snapshot_price, quote_amount)
 
     if not EXCHANGE_API_KEY or not EXCHANGE_SECRET_KEY:
         return _result(
@@ -128,21 +174,29 @@ def execute_demo_order(
     try:
         exchange = _new_exchange(authenticated=True)
         markets = exchange.load_markets()
-        amount, cost = _prepare_order(exchange, markets, symbol, amount, price, quote_cap)
-        if side == "sell":
-            base_asset = symbol.split("/")[0]
-            balance = exchange.fetch_balance()
-            free_balances = balance.get("free") if isinstance(balance, Mapping) else None
-            free_amount = (
-                _positive_number(free_balances.get(base_asset))
-                if isinstance(free_balances, Mapping)
-                else None
-            )
-            if free_amount is None or amount > free_amount + 1e-12:
-                raise ExecutionValidationError(
-                    "Available base-asset balance is insufficient for this SELL."
-                )
-        order = exchange.create_order(symbol, "market", side, amount)
+        timeframe = risk_decision.get("timeframe")
+        ticker = exchange.fetch_ticker(symbol)
+        balance = exchange.fetch_balance()
+        price = _fresh_ticker_price(ticker, side, _utc_now())
+        quote_amount = min(
+            approved_quote,
+            approved_amount * price,
+            MAX_QUOTE_EXPOSURE_USDT,
+        )
+        if not math.isfinite(quote_amount) or quote_amount <= 0:
+            raise ExecutionValidationError("Order quote amount is invalid.")
+        amount = quote_amount / price
+        _validate_snapshot_freshness(snapshot, timeframe, _utc_now())
+        _validate_available_balance(balance, side, symbol, quote_amount, price)
+        _prepare_quote_order(markets, symbol, quote_amount, price)
+        order = exchange.create_order(
+            symbol,
+            "market",
+            side,
+            quote_amount,
+            None,
+            {"quoteOrderQty": quote_amount},
+        )
     except ccxt.BaseError as error:
         return _result(
             "FAILED",
@@ -162,8 +216,11 @@ def execute_demo_order(
         symbol,
         side,
         amount,
-        ["Market order submitted to Binance Spot Testnet."],
-        estimated_cost=cost,
+        [
+            "Market order submitted to Binance Spot Testnet with quoteOrderQty "
+            f"capped at {MAX_QUOTE_EXPOSURE_USDT:g} USDT; final fill cost and fees may differ."
+        ],
+        estimated_cost=quote_amount,
     )
 
 
@@ -277,6 +334,132 @@ def _prepare_order(
     return amount, estimated_cost
 
 
+def _prepare_quote_order(
+    markets: Mapping[str, Any],
+    symbol: str | None,
+    quote_amount: float,
+    price: float,
+) -> None:
+    if not symbol or symbol not in markets:
+        raise ExecutionValidationError("Symbol is not available in testnet markets.")
+    if (
+        not math.isfinite(quote_amount)
+        or quote_amount <= 0
+        or quote_amount > MAX_QUOTE_EXPOSURE_USDT
+    ):
+        raise ExecutionValidationError(
+            f"Requested quote amount exceeds the hard {MAX_QUOTE_EXPOSURE_USDT:g} USDT limit."
+        )
+
+    market = markets[symbol]
+    info = market.get("info") if isinstance(market, Mapping) else None
+    if (
+        not isinstance(info, Mapping)
+        or info.get("quoteOrderQtyMarketAllowed") is not True
+    ):
+        raise ExecutionValidationError(
+            "Exchange does not confirm quote-sized market orders are supported."
+        )
+
+    limits = market.get("limits", {}) if isinstance(market, Mapping) else {}
+    amount_limits = limits.get("amount") if isinstance(limits, Mapping) else None
+    cost_limits = limits.get("cost") if isinstance(limits, Mapping) else None
+    amount_min = _nonnegative_number(
+        amount_limits.get("min") if isinstance(amount_limits, Mapping) else None
+    )
+    cost_min = _nonnegative_number(
+        cost_limits.get("min") if isinstance(cost_limits, Mapping) else None
+    )
+    estimated_base = quote_amount / price
+    if amount_min is not None and estimated_base < amount_min:
+        raise ExecutionValidationError("Order amount is below the exchange minimum.")
+    if cost_min is not None and quote_amount < cost_min:
+        raise ExecutionValidationError("Order quote amount is below the exchange minimum.")
+
+
+def _validate_available_balance(
+    balance: Any,
+    side: str,
+    symbol: str,
+    quote_amount: float,
+    price: float,
+) -> None:
+    assets = symbol.split("/")
+    if len(assets) != 2 or not all(assets):
+        raise ExecutionValidationError("Market symbol must include base and quote assets.")
+    base_asset, quote_asset = assets
+    balance_asset = quote_asset if side == "buy" else base_asset
+    required = quote_amount if side == "buy" else quote_amount / price
+    free_balances = balance.get("free") if isinstance(balance, Mapping) else None
+    free_amount = (
+        _nonnegative_number(free_balances.get(balance_asset))
+        if isinstance(free_balances, Mapping)
+        else None
+    )
+    if free_amount is None:
+        asset_kind = "quote-asset" if side == "buy" else "base-asset"
+        raise ExecutionValidationError(
+            f"Available {asset_kind} balance is unavailable or invalid."
+        )
+    if required > free_amount:
+        asset_kind = "quote-asset" if side == "buy" else "base-asset"
+        action = "BUY" if side == "buy" else "SELL"
+        raise ExecutionValidationError(
+            f"Available {asset_kind} balance is insufficient for this {action}."
+        )
+
+
+def _validate_snapshot_freshness(
+    snapshot: Mapping[str, Any] | None,
+    timeframe: Any,
+    now: datetime,
+) -> None:
+    if not isinstance(snapshot, Mapping) or not isinstance(timeframe, str):
+        raise ExecutionValidationError("A timestamped market snapshot is required.")
+    if snapshot.get("timeframe") != timeframe or timeframe not in TIMEFRAME_SECONDS:
+        raise ExecutionValidationError("Market snapshot timeframe is invalid.")
+    timestamp = snapshot.get("last_closed_timestamp")
+    if not isinstance(timestamp, str):
+        raise ExecutionValidationError("Market snapshot timestamp is missing.")
+    try:
+        candle_open = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+    except ValueError:
+        raise ExecutionValidationError("Market snapshot timestamp is invalid.") from None
+    if candle_open.tzinfo is None:
+        raise ExecutionValidationError("Market snapshot timestamp must include a timezone.")
+
+    interval = TIMEFRAME_SECONDS[timeframe]
+    candle_close = candle_open.astimezone(timezone.utc) + timedelta(seconds=interval)
+    age_seconds = (now.astimezone(timezone.utc) - candle_close).total_seconds()
+    if (
+        age_seconds < -MAX_CLOCK_SKEW_SECONDS
+        or age_seconds > interval + MAX_CLOCK_SKEW_SECONDS
+    ):
+        raise ExecutionValidationError("Market snapshot is stale.")
+
+
+def _fresh_ticker_price(
+    ticker: Any,
+    side: str,
+    now: datetime,
+) -> float:
+    if not isinstance(ticker, Mapping):
+        raise ExecutionValidationError("Current market ticker is invalid.")
+    timestamp_ms = _positive_number(ticker.get("timestamp"))
+    if timestamp_ms is None:
+        raise ExecutionValidationError("Current market ticker timestamp is invalid.")
+    age_seconds = now.astimezone(timezone.utc).timestamp() - timestamp_ms / 1000
+    if (
+        age_seconds < -MAX_CLOCK_SKEW_SECONDS
+        or age_seconds > MAX_MARKET_TICKER_AGE_SECONDS
+    ):
+        raise ExecutionValidationError("Current market ticker is stale.")
+    price = _positive_number(ticker.get("ask" if side == "buy" else "bid"))
+    if price is None:
+        raise ExecutionValidationError("Current market price is invalid.")
+    return price
+
+
 def _resolve_snapshot(
     risk_decision: Mapping[str, Any],
     snapshot: Mapping[str, Any] | None,
@@ -353,3 +536,7 @@ def _positive_number(value: Any) -> float | None:
 def _nonnegative_number(value: Any) -> float | None:
     number = _finite_number(value)
     return number if number is not None and number >= 0 else None
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)

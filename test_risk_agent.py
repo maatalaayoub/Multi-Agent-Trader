@@ -82,6 +82,16 @@ class RiskManagerTests(unittest.TestCase):
         self.assertEqual(result["position_size_base"], 5.0)
         self.assertEqual(result["risk_reward_ratio"], 1.5)
 
+    def test_configured_risk_above_hard_limit_is_capped(self) -> None:
+        with patch.object(risk_manager, "RISK_PER_TRADE_PCT", 8.0):
+            result = risk_manager.evaluate_risk(
+                _buy_analysis(), market_snapshot=SNAPSHOT, account_balance=1000.0
+            )
+
+        self.assertEqual(result["decision"], "APPROVED")
+        self.assertEqual(result["risk_amount_quote"], 10.0)
+        self.assertIn("capped at the 1% hard maximum", result["reasons"][0])
+
     def test_low_confidence_is_rejected(self) -> None:
         analysis = {**_buy_analysis(), "confidence": 59}
         result = risk_manager.evaluate_risk(

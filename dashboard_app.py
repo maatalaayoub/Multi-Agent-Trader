@@ -1,9 +1,10 @@
-"""Loopback-only FastAPI dashboard for the demo trading pipeline.
+"""Authenticated, loopback-only FastAPI dashboard for the demo trading pipeline.
 
-The dashboard API has no authentication. Keep it bound to localhost and never
-expose it to a network.
+Every API request requires a bearer token. Keep the dashboard bound to localhost
+as defense in depth; network access still requires proper authentication.
 """
 
+import hmac
 import ipaddress
 import math
 import subprocess
@@ -26,6 +27,7 @@ from agents.technical_analyst import analyze_market
 from config import (
     ALLOW_TESTNET_EXECUTION,
     AUTOPILOT_ENABLED,
+    DASHBOARD_API_TOKEN,
     DEFAULT_SYMBOL,
     DEFAULT_TIMEFRAME,
     EXCHANGE_API_KEY,
@@ -109,6 +111,51 @@ class LoopbackOnlyMiddleware:
                     return
         await self.app(scope, receive, send)
 
+
+class DashboardAPITokenMiddleware:
+    """Require the configured bearer token on every dashboard API request."""
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        path = scope.get("path", "")
+        if scope.get("type") == "http" and (
+            path == "/api" or path.startswith("/api/")
+        ):
+            if not DASHBOARD_API_TOKEN:
+                await JSONResponse(
+                    status_code=503,
+                    content={"detail": "Dashboard API authentication is not configured."},
+                )(scope, receive, send)
+                return
+
+            authorization = next(
+                (
+                    value
+                    for name, value in scope.get("headers", [])
+                    if name.lower() == b"authorization"
+                ),
+                b"",
+            )
+            scheme, separator, supplied_token = authorization.partition(b" ")
+            if (
+                not separator
+                or scheme.lower() != b"bearer"
+                or not hmac.compare_digest(
+                    supplied_token.strip(), DASHBOARD_API_TOKEN.encode("utf-8")
+                )
+            ):
+                await JSONResponse(
+                    status_code=401,
+                    content={"detail": "Dashboard API authentication is required."},
+                    headers={"WWW-Authenticate": "Bearer"},
+                )(scope, receive, send)
+                return
+
+        await self.app(scope, receive, send)
+
+
 app = FastAPI(
     title="Multi-Agent Demo Trading Dashboard",
     docs_url=None,
@@ -116,6 +163,7 @@ app = FastAPI(
     openapi_url=None,
 )
 app.add_middleware(LoopbackOnlyMiddleware)
+app.add_middleware(DashboardAPITokenMiddleware)
 
 
 class AnalysisRequest(BaseModel):
@@ -613,6 +661,7 @@ DASHBOARD_HTML = r"""<!doctype html>
     .autopilot-controls { display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
     label { color:var(--muted); font-size:13px; display:flex; flex-direction:column; gap:6px; }
     select,button { font:inherit; border-radius:5px; border:1px solid #cbd6e2; padding:10px 12px; color:var(--text); background:#fff; }
+    .controls input { min-width:240px; padding:10px 12px; border:1px solid #cbd6e2; border-radius:5px; color:var(--text); background:#fff; font:inherit; }
     button { cursor:pointer; font-weight:700; background:#f7f9fc; transition:background .15s,border-color .15s; }
     button:hover:not(:disabled) { background:#edf3f9; border-color:#9eafc2; }
     button:focus-visible,input:focus-visible,select:focus-visible { outline:3px solid #9cc8f3; outline-offset:2px; }
@@ -713,6 +762,11 @@ DASHBOARD_HTML = r"""<!doctype html>
     </div>
   </header>
   <div class="controls">
+    <label for="apiTokenInput">Dashboard API token<input id="apiTokenInput" type="password" autocomplete="off" spellcheck="false"></label>
+    <button class="primary" id="connectApiButton">Connect API</button>
+    <button id="lockApiButton" disabled>Lock API</button>
+  </div>
+  <div class="controls">
     <label>Symbol<select id="symbol"><option>BTC/USDT</option><option>ETH/USDT</option><option>BNB/USDT</option></select></label>
     <label>Timeframe<select id="timeframe"><option>1h</option><option>15m</option><option>4h</option><option>1d</option></select></label>
     <button class="primary" id="analyzeButton"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3v18h18"/><path d="m7 14 4-4 3 3 6-7"/></svg>Run Analysis &amp; Risk Check</button>
@@ -721,7 +775,7 @@ DASHBOARD_HTML = r"""<!doctype html>
     <label class="check"><input type="checkbox" id="confirmToggle"> I explicitly confirm a Testnet order</label>
     <button class="danger" id="executeButton"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 20 6v5c0 5-3.4 8.3-8 10-4.6-1.7-8-5-8-10V6l8-3Z"/><path d="m9 12 2 2 4-4"/></svg><span id="executeButtonLabel">Execute Demo Order</span></button>
   </div>
-  <p class="warning">Security: this dashboard API has no authentication. It is bound to 127.0.0.1; do not bind it to 0.0.0.0 or expose it to a network.</p>
+  <p class="warning">Every API request requires the configured bearer token. The token stays in page memory and is sent only in the Authorization header. Loopback binding is defense in depth, not authentication.</p>
   <p class="warning">Orders are disabled by default. A real order can only target Binance Spot Testnet and requires both ALLOW_TESTNET_EXECUTION=True and explicit confirmation.</p>
   <p class="status" id="statusLine" role="status">Ready. Run an analysis to populate the dashboard.</p>
   <section class="grid">
@@ -802,6 +856,7 @@ DASHBOARD_HTML = r"""<!doctype html>
 <script>
 const $ = id => document.getElementById(id);
 let config = {allow_testnet_execution:false, use_testnet:true, autopilot_enabled:false, execution_available:false};
+let apiToken = "";
 let latest = null;
 let balanceAssets = [];
 let balancePage = 1;
@@ -845,11 +900,53 @@ function setStatus(message, bad=false) {
   $("statusLine").style.color = bad ? "var(--red)" : "var(--muted)";
 }
 async function request(path, body) {
-  const options = body === undefined ? {} : {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)};
+  if (!apiToken) throw new Error("Enter the dashboard API token and connect first.");
+  const headers = {Authorization:`Bearer ${apiToken}`};
+  if (body !== undefined) headers["Content-Type"] = "application/json";
+  const options = body === undefined
+    ? {headers}
+    : {method:"POST",headers,body:JSON.stringify(body)};
   const response = await fetch(path, options);
   const data = await response.json();
+  if (response.status === 401) {
+    lockDashboard();
+    throw new Error("Dashboard API authentication failed. Re-enter the token.");
+  }
+  if (response.status === 503 && data.detail === "Dashboard API authentication is not configured.") {
+    lockDashboard();
+  }
   if (!response.ok) throw new Error(data.detail || "Request failed.");
   return data;
+}
+function lockDashboard() {
+  apiToken = "";
+  $("apiTokenInput").value = "";
+  $("lockApiButton").disabled = true;
+  config = {allow_testnet_execution:false, use_testnet:true, autopilot_enabled:false, execution_available:false};
+  updateExecutionControls();
+  $("startAutopilotButton").disabled = true;
+  $("stopAutopilotButton").disabled = true;
+  $("generateReportButton").disabled = true;
+}
+async function connectDashboard() {
+  const input = $("apiTokenInput");
+  apiToken = input.value.trim();
+  input.value = "";
+  if (!apiToken) {
+    setStatus("Enter the dashboard API token to connect.",true);
+    return;
+  }
+  $("lockApiButton").disabled = false;
+  $("connectApiButton").disabled = true;
+  try {
+    await loadConfig();
+    await Promise.all([refreshBalances(),refreshState(),refreshAutopilot()]);
+    setStatus("Dashboard API connected.");
+  } catch (error) {
+    setStatus(error.message,true);
+  } finally {
+    $("connectApiButton").disabled = false;
+  }
 }
 function metric(parent, label, value) {
   const box = document.createElement("div");
@@ -1091,8 +1188,8 @@ function renderAutopilot(data) {
   const status = data.status || {};
   text("autopilotStatus", `Worker ${status.worker_status || "UNKNOWN"} · configured ${status.enabled ? "ON" : "OFF"} · ${status.last_cycle_at ? "last cycle " + status.last_cycle_at : "no cycle recorded"}`);
   const managedRunning = status.dashboard_process_running === true;
-  $("startAutopilotButton").disabled = !config.autopilot_enabled || !config.use_testnet || managedRunning;
-  $("stopAutopilotButton").disabled = !managedRunning;
+  $("startAutopilotButton").disabled = !apiToken || !config.autopilot_enabled || !config.use_testnet || managedRunning;
+  $("stopAutopilotButton").disabled = !apiToken || !managedRunning;
   text(
     "autopilotHint",
     !config.autopilot_enabled
@@ -1176,9 +1273,12 @@ async function loadConfig() {
 }
 function updateExecutionControls() {
   const dry = $("dryRunToggle").checked;
-  $("confirmToggle").disabled = dry || !config.allow_testnet_execution;
+  $("analyzeButton").disabled = !apiToken;
+  $("dryRunButton").disabled = !apiToken;
+  $("generateReportButton").disabled = !apiToken;
+  $("confirmToggle").disabled = !apiToken || dry || !config.allow_testnet_execution;
   text("executeButtonLabel", dry ? "Execute Demo Order (Dry Run)" : "Execute Demo Order (Testnet)");
-  $("executeButton").disabled = !config.execution_available || (!dry && (!config.allow_testnet_execution || !config.use_testnet));
+  $("executeButton").disabled = !apiToken || !config.execution_available || (!dry && (!config.allow_testnet_execution || !config.use_testnet));
 }
 async function runAnalysis() {
   setStatus("Fetching closed candles and running the agent pipeline…");
@@ -1323,6 +1423,14 @@ async function stopAutopilot() {
   }
 }
 $("analyzeButton").addEventListener("click",runAnalysis);
+$("connectApiButton").addEventListener("click",connectDashboard);
+$("lockApiButton").addEventListener("click",() => {
+  lockDashboard();
+  setStatus("Dashboard API locked.");
+});
+$("apiTokenInput").addEventListener("keydown",event => {
+  if (event.key === "Enter") connectDashboard();
+});
 $("dryRunButton").addEventListener("click",dryRun);
 $("executeButton").addEventListener("click",executeFromControl);
 $("dryRunToggle").addEventListener("change",updateExecutionControls);
@@ -1338,10 +1446,12 @@ $("assetPageSize").addEventListener("change",() => {
   balancePage = 1;
   renderBalanceList();
 });
-loadConfig().catch(error => setStatus(error.message,true));
-refreshBalances();
-refreshState().catch(() => {});
-refreshAutopilot().catch(() => {});
+updateExecutionControls();
+setStatus("Enter the dashboard API token to connect.");
+window.addEventListener("pagehide",() => {
+  apiToken = "";
+  $("apiTokenInput").value = "";
+});
 </script>
 </body>
 </html>"""

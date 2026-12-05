@@ -1,5 +1,8 @@
 """Verify dashboard controls gate and manage the autopilot worker."""
 
+import io
+import json
+import logging
 import tempfile
 import threading
 import unittest
@@ -14,6 +17,69 @@ isolate_test_environment()
 from fastapi import HTTPException
 
 import dashboard_app
+
+
+def _asgi_request(
+    path: str,
+    *,
+    method: str = "GET",
+    headers: dict[str, str] | None = None,
+    body: bytes = b"",
+    server: tuple[str, int] = ("127.0.0.1", 8000),
+    client: tuple[str, int] = ("127.0.0.1", 12345),
+) -> tuple[int, list[tuple[bytes, bytes]], str]:
+    async def invoke() -> tuple[int, list[tuple[bytes, bytes]], str]:
+        messages = []
+        request_sent = False
+
+        async def receive():
+            nonlocal request_sent
+            if request_sent:
+                return {"type": "http.disconnect"}
+            request_sent = True
+            return {"type": "http.request", "body": body, "more_body": False}
+
+        async def send(message):
+            messages.append(message)
+
+        request_headers = [
+            (name.lower().encode("latin-1"), value.encode("latin-1"))
+            for name, value in (headers or {}).items()
+        ]
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0", "spec_version": "2.3"},
+            "http_version": "1.1",
+            "method": method,
+            "scheme": "http",
+            "path": path,
+            "raw_path": path.encode("ascii"),
+            "query_string": b"",
+            "root_path": "",
+            "headers": request_headers,
+            "client": client,
+            "server": server,
+            "state": {},
+        }
+        await dashboard_app.app(scope, receive, send)
+        status = next(
+            message["status"]
+            for message in messages
+            if message["type"] == "http.response.start"
+        )
+        response_headers = next(
+            message["headers"]
+            for message in messages
+            if message["type"] == "http.response.start"
+        )
+        response_body = b"".join(
+            message.get("body", b"")
+            for message in messages
+            if message["type"] == "http.response.body"
+        ).decode("utf-8")
+        return status, response_headers, response_body
+
+    return asyncio.run(invoke())
 
 
 class FakeProcess:
@@ -115,6 +181,146 @@ class DashboardAutopilotTests(unittest.TestCase):
         )
         self.assertEqual(rejected, 403)
         self.assertEqual(allowed, 200)
+
+    def test_api_rejects_unauthenticated_routes_before_execution_or_start(self) -> None:
+        body = json.dumps(
+            {
+                "dry_run": False,
+                "confirm": True,
+                "request_id": "unauthenticated-request",
+                "analysis_run_id": "a" * 32,
+            }
+        ).encode("utf-8")
+        with (
+            patch.object(dashboard_app, "DASHBOARD_API_TOKEN", "test-token"),
+            patch.object(dashboard_app, "AUTOPILOT_ENABLED", True),
+            patch.object(dashboard_app, "ALLOW_TESTNET_EXECUTION", True),
+            patch.object(dashboard_app.subprocess, "Popen") as popen,
+            patch.object(dashboard_app, "execute_demo_order") as execute,
+        ):
+            requests = (
+                _asgi_request("/api/state"),
+                _asgi_request(
+                    "/api/execute",
+                    method="POST",
+                    headers={"Content-Type": "application/json"},
+                    body=body,
+                ),
+                _asgi_request(
+                    "/api/autopilot/start",
+                    method="POST",
+                    headers={"Content-Type": "application/json"},
+                    body=b"{}",
+                ),
+            )
+
+        self.assertEqual([response[0] for response in requests], [401, 401, 401])
+        popen.assert_not_called()
+        execute.assert_not_called()
+
+    def test_valid_bearer_token_allows_authenticated_api_request(self) -> None:
+        token = "test-dashboard-token"
+        with patch.object(dashboard_app, "DASHBOARD_API_TOKEN", token):
+            status, _, body = _asgi_request(
+                "/api/config",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+
+        self.assertEqual(status, 200)
+        self.assertIn("use_testnet", json.loads(body))
+
+    def test_missing_token_configuration_fails_closed(self) -> None:
+        with (
+            patch.object(dashboard_app, "DASHBOARD_API_TOKEN", ""),
+            patch.object(dashboard_app, "AUTOPILOT_ENABLED", True),
+            patch.object(dashboard_app, "ALLOW_TESTNET_EXECUTION", True),
+            patch.object(dashboard_app.subprocess, "Popen") as popen,
+            patch.object(dashboard_app, "execute_demo_order") as execute,
+        ):
+            responses = (
+                _asgi_request(
+                    "/api/config",
+                    headers={"Authorization": "Bearer supplied-token"},
+                ),
+                _asgi_request(
+                    "/api/execute",
+                    method="POST",
+                    headers={
+                        "Authorization": "Bearer supplied-token",
+                        "Content-Type": "application/json",
+                    },
+                    body=b'{"dry_run":false,"confirm":true}',
+                ),
+                _asgi_request(
+                    "/api/autopilot/start",
+                    method="POST",
+                    headers={
+                        "Authorization": "Bearer supplied-token",
+                        "Content-Type": "application/json",
+                    },
+                    body=b"{}",
+                ),
+            )
+
+        self.assertEqual([response[0] for response in responses], [503, 503, 503])
+        self.assertTrue(all("supplied-token" not in response[2] for response in responses))
+        popen.assert_not_called()
+        execute.assert_not_called()
+
+    def test_forwarded_proxy_headers_do_not_bypass_api_authentication(self) -> None:
+        with (
+            patch.object(dashboard_app, "DASHBOARD_API_TOKEN", "configured-token"),
+            patch.object(dashboard_app, "AUTOPILOT_ENABLED", True),
+            patch.object(dashboard_app.subprocess, "Popen") as popen,
+        ):
+            status, _, _ = _asgi_request(
+                "/api/autopilot/start",
+                method="POST",
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Forwarded-For": "127.0.0.1",
+                    "X-Forwarded-Host": "localhost",
+                    "X-Forwarded-Proto": "https",
+                    "X-Real-IP": "127.0.0.1",
+                },
+                body=b"{}",
+                server=("127.0.0.1", 8000),
+                client=("203.0.113.8", 54321),
+            )
+
+        self.assertEqual(status, 401)
+        popen.assert_not_called()
+
+    def test_api_responses_and_captured_logs_never_include_token(self) -> None:
+        token = "test-dashboard-secret"
+        captured_logs = io.StringIO()
+        handler = logging.StreamHandler(captured_logs)
+        root_logger = logging.getLogger()
+        root_logger.addHandler(handler)
+        try:
+            with patch.object(dashboard_app, "DASHBOARD_API_TOKEN", token):
+                valid_response = _asgi_request(
+                    "/api/config",
+                    headers={"Authorization": f"Bearer {token}"},
+                )
+                invalid_response = _asgi_request(
+                    "/api/state",
+                    headers={"Authorization": "Bearer wrong-token"},
+                )
+                dashboard_html = dashboard_app.dashboard()
+        finally:
+            root_logger.removeHandler(handler)
+            handler.close()
+
+        response_text = (
+            valid_response[2]
+            + str(valid_response[1])
+            + invalid_response[2]
+            + str(invalid_response[1])
+            + dashboard_html
+        )
+        self.assertNotIn(token, response_text)
+        self.assertNotIn(token, captured_logs.getvalue())
 
     def test_confirmed_execution_replay_returns_conflict_without_resubmission(self) -> None:
         analysis_run_id = "a" * 32

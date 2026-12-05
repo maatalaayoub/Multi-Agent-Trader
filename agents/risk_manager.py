@@ -12,6 +12,7 @@ from config import (
     EXCHANGE_API_KEY,
     EXCHANGE_SECRET_KEY,
     MAX_ATR_PCT,
+    MAX_RISK_PER_TRADE_PCT,
     MIN_CONFIDENCE,
     MIN_RISK_REWARD,
     RISK_PER_TRADE_PCT,
@@ -232,7 +233,12 @@ def evaluate_risk(
             risk_reward=risk_reward,
         )
 
-    max_risk_amount = available_balance * RISK_PER_TRADE_PCT / 100
+    effective_risk_pct = min(RISK_PER_TRADE_PCT, MAX_RISK_PER_TRADE_PCT)
+    if RISK_PER_TRADE_PCT > MAX_RISK_PER_TRADE_PCT:
+        notes.append(
+            f"Configured risk per trade was capped at the {MAX_RISK_PER_TRADE_PCT:g}% hard maximum."
+        )
+    max_risk_amount = available_balance * effective_risk_pct / 100
     if not math.isfinite(max_risk_amount) or max_risk_amount <= 0:
         return _result(
             analysis,

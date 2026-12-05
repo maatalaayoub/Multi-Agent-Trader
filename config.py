@@ -15,6 +15,7 @@ DEFAULT_TIMEFRAME = "1h"
 USE_TESTNET = True
 EXCHANGE_API_KEY = os.getenv("EXCHANGE_API_KEY", "").strip()
 EXCHANGE_SECRET_KEY = os.getenv("EXCHANGE_SECRET_KEY", "").strip()
+DASHBOARD_API_TOKEN = os.getenv("DASHBOARD_API_TOKEN", "").strip()
 
 # OpenAI-compatible chat-completions settings. Keep the API key in .env.
 LLM_API_KEY = os.getenv("LLM_API_KEY", "").strip()
@@ -59,6 +60,8 @@ def _read_bool_setting(name: str, default: bool) -> bool:
 
 RISK_PER_TRADE_PCT = _read_float_setting("RISK_PER_TRADE_PCT", 1.0)
 RISK_PER_TRADE_PERCENT = RISK_PER_TRADE_PCT
+MAX_RISK_PER_TRADE_PCT = 1.0
+MAX_QUOTE_EXPOSURE_USDT = 50.0
 MIN_CONFIDENCE = _read_int_setting("MIN_CONFIDENCE", 60)
 MIN_RISK_REWARD = _read_float_setting("MIN_RISK_REWARD", 1.5)
 MAX_ATR_PCT = _read_float_setting("MAX_ATR_PCT", 8.0)
